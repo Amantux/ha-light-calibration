@@ -60,6 +60,7 @@ from .const import (
     DOMAIN,
 )
 
+LEDS_ALL, LEDS_RGB, LEDS_WHITE = "all", "rgb", "white"
 CHANNEL_COUNT = {"rgb": 3, "rgbw": 4, "rgbww": 5}
 CURVE_STEPS = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0)
 # If all LEDs together miss the prediction by more than this, the lamp does not
@@ -78,7 +79,10 @@ async def async_setup_entry(
     platform = entity_platform.async_get_current_platform()
     platform.async_register_entity_service(
         "calibrate",
-        {vol.Optional("method", default="auto"): vol.In(["auto", "channels", "colors"])},
+        {
+            vol.Optional("leds", default=LEDS_ALL): vol.In([LEDS_ALL, LEDS_RGB, LEDS_WHITE]),
+            vol.Optional("method", default="auto"): vol.In(["auto", "channels", "colors"]),
+        },
         "async_calibrate",
     )
     platform.async_register_entity_service(
@@ -101,6 +105,9 @@ class CalibratedLight(LightEntity, RestoreEntity):
         if self._align == ALIGN_COLOR:
             self._group = ""
         self._source_modes = {ColorMode(mode) for mode in entry.data[CONF_MODES]}
+        self._has_white_leds = color_temp_supported(self._source_modes) or bool(
+            self._source_modes & {ColorMode.RGBWW, ColorMode.RGBW}
+        )
         self._busy = False
         self._attr_unique_id = entry.entry_id
         self._attr_name = entry.title
@@ -159,6 +166,9 @@ class CalibratedLight(LightEntity, RestoreEntity):
         return {
             "source": self._source,
             "calibration": method or "not calibrated",
+            "calibrated_leds": [
+                name for name in (LEDS_RGB, LEDS_WHITE) if self._has_part(name)
+            ],
             "align": self._align,
             "brightness_group": self._group or None,
         }
@@ -226,10 +236,11 @@ class CalibratedLight(LightEntity, RestoreEntity):
     ) -> dict[str, Any]:
         """Translate a wanted color into what this lamp must be told."""
         model = self._model
-        if model is None:
+        full = self._full_luminance(xy, kelvin)
+        if full is None:  # these LEDs are not calibrated
             return self._uncorrected(xy, kelvin, brightness)
         goal = self._goal_luminance(xy, kelvin, brightness)
-        level = goal / self._full_luminance(xy, kelvin)
+        level = goal / full
         if self._align == ALIGN_BRIGHTNESS:
             if isinstance(model, ChannelModel):
                 drives = self._uncorrected_drives(xy, kelvin)
@@ -239,15 +250,16 @@ class CalibratedLight(LightEntity, RestoreEntity):
                     # temperature for an RGBWW light, so send the LED values instead.
                     return self._channel_command([d * scale for d in drives])
                 return self._uncorrected(xy, None, max(1, round(255 * scale)))
-            asked = max(1, round(255 * model.brightness(level)))
+            kind = "kelvin" if xy is None and model.whites else "xy"
+            asked = max(1, round(255 * model.brightness(level, kind)))
             return self._uncorrected(xy, kelvin, asked)
 
         white = xy is None
         target = kelvin_to_xy(kelvin) if white else tuple(xy)
         if isinstance(model, ChannelModel):
-            return self._channel_command(model.drive(target, level))
+            return self._channel_command(model.drive(target, white, level))
         kind, value, _ = model.request(target, white)
-        asked = max(1, round(255 * model.brightness(level)))
+        asked = max(1, round(255 * model.brightness(level, kind)))
         if kind == "kelvin":
             return self._uncorrected(None, value, asked)
         return self._uncorrected(value, None, asked)
@@ -269,12 +281,29 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 values = color_util.color_rgb_to_rgbw(*values)
         return [value / 255 for value in values]
 
+    def _has_part(self, leds: str) -> bool:
+        """Whether the color or the white LEDs have been measured."""
+        model = self._model
+        if isinstance(model, ChannelModel):
+            return bool(model.rgb if leds == LEDS_RGB else model.white)
+        if isinstance(model, ColorBoxModel):
+            return bool(model.colors if leds == LEDS_RGB else model.whites)
+        return False
+
+    def _is_calibrated(self, xy: tuple[float, float] | None) -> bool:
+        """Whether a color, or a color temperature if xy is None, can be corrected."""
+        if xy is not None or not self._has_white_leds:
+            return self._has_part(LEDS_RGB)
+        # A single white LED can only make other whites together with the color LEDs.
+        single = isinstance(self._model, ChannelModel) and len(self._model.white) == 1
+        return self._has_part(LEDS_WHITE) and (not single or self._has_part(LEDS_RGB))
+
     def _full_luminance(
         self, xy: tuple[float, float] | None, kelvin: int | None
     ) -> float | None:
-        """This lamp's luminance for a color at 100%, or None if it can't show colors."""
+        """This lamp's luminance for a color at 100%, or None if that isn't calibrated."""
         model = self._model
-        if xy is not None and isinstance(model, ColorBoxModel) and not model.colors:
+        if not self._is_calibrated(xy):
             return None
         if self._align != ALIGN_BRIGHTNESS:
             target = kelvin_to_xy(kelvin) if xy is None else tuple(xy)
@@ -289,9 +318,11 @@ class CalibratedLight(LightEntity, RestoreEntity):
 
     def _goal_luminance(
         self, xy: tuple[float, float] | None, kelvin: int | None, brightness: int
-    ) -> float:
-        """Luminance wanted for a brightness, in sensor units."""
+    ) -> float | None:
+        """Luminance wanted for a brightness, or None if that isn't calibrated."""
         full = self._full_luminance(xy, kelvin)
+        if full is None:
+            return None
         if self._group:
             shared = self._data.shared_luminance(self._group, xy, kelvin)
             full = min(full, shared) if shared is not None else full
@@ -314,18 +345,38 @@ class CalibratedLight(LightEntity, RestoreEntity):
 
     # --- Measurement ---------------------------------------------------------
 
-    def _load_profile(self) -> None:
+    def _profile(self) -> dict | None:
+        """The stored calibration, converted if version 0.3 or older wrote it."""
         profile = self._data.profiles.get(self._profile_id)
+        if profile is not None and "channels" in profile:
+            leds = profile["channels"]
+            return {
+                "method": "channels",
+                "mode": profile["mode"],
+                "rgb": leds[:3],
+                "white": leds[3:],
+                "whites_mix": profile.get("whites_mix", True),
+            }
+        if profile is not None and "curve" in profile:
+            curve = profile["curve"]
+            return {**profile, "color_curve": curve, "white_curve": curve}
+        return profile
+
+    def _load_profile(self) -> None:
+        profile = self._profile()
         if profile is None:
             self._model = None
         elif profile["method"] == "channels":
             self._channel_mode = profile["mode"]
             self._model = ChannelModel(
-                profile["channels"], profile.get("whites_mix", True)
+                profile["rgb"], profile["white"], profile["whites_mix"]
             )
         else:
             self._model = ColorBoxModel(
-                profile["colors"], profile["whites"], profile["curve"]
+                profile["colors"],
+                profile["whites"],
+                profile["color_curve"],
+                profile["white_curve"],
             )
         self._data.members.pop(self._profile_id, None)
         if self._model is not None and self._group:
@@ -372,18 +423,31 @@ class CalibratedLight(LightEntity, RestoreEntity):
             return ColorMode.RGB.value
         return None
 
-    async def async_calibrate(self, method: str) -> None:
-        """Measure this lamp and store its correction."""
+    async def async_calibrate(self, method: str, leds: str) -> None:
+        """Measure this lamp, or only its color or white LEDs, and store the result."""
         mode = self._pick_channel_mode()
         if method == "channels" and mode is None:
             raise HomeAssistantError("This light does not offer control of each LED")
+        if leds == LEDS_RGB and not color_supported(self._source_modes):
+            raise HomeAssistantError("This light has no color LEDs")
+        if leds == LEDS_WHITE and not self._has_white_leds:
+            raise HomeAssistantError("This light has no separate white LEDs")
+
+        # When only one part is measured, keep the other part.
+        old = self._profile() if leds != LEDS_ALL else None
+        use_channels = mode is not None and method != "colors"
+        if old is not None and method == "auto":
+            use_channels = old["method"] == "channels"
+        if old is not None and use_channels != (old["method"] == "channels"):
+            old = None  # the two methods cannot be combined
 
         async def measure(dark: Vec) -> dict:
-            if mode is not None and method != "colors":
-                profile = await self._measure_channels(mode, dark, method == "channels")
+            if use_channels:
+                force = method == "channels"
+                profile = await self._measure_channels(mode, dark, force, leds, old)
                 if profile is not None:
                     return profile
-            return await self._measure_colors(dark)
+            return await self._measure_colors(dark, leds, old)
 
         self._data.profiles[self._profile_id] = await self._with_sensor(measure)
         await self._data.async_save()
@@ -391,22 +455,50 @@ class CalibratedLight(LightEntity, RestoreEntity):
         if self._attr_is_on:
             await self.async_turn_on()
         self.async_write_ha_state()
+        done = {
+            LEDS_ALL: self.name,
+            LEDS_RGB: f"RGB on {self.name}",
+            LEDS_WHITE: f"White on {self.name}",
+        }[leds]
         persistent_notification.async_create(
             self.hass,
-            f"{self.name} is calibrated. Run light_calibration.verify to check the result.",
+            f"{done} is calibrated. Run light_calibration.verify to check the result.",
             "Light Calibration",
             f"{DOMAIN}_{self._profile_id}",
         )
 
-    async def _measure_channels(self, mode: str, dark: Vec, force: bool) -> dict | None:
+    async def _setup_change(self, command: dict, before: float, dark: Vec) -> float:
+        """Factor that converts new readings to the units of an earlier calibration.
+
+        The sensor may have moved since then, so a light measured that time is
+        measured again.
+        """
+        return before / (await self._measure(command, dark))[1]
+
+    async def _measure_channels(
+        self, mode: str, dark: Vec, force: bool, leds: str, old: dict | None
+    ) -> dict | None:
         count = CHANNEL_COUNT[mode]
-        channels = []
-        for index in range(count):
-            color = [255 if i == index else 0 for i in range(count)]
+
+        def only(index: int) -> dict[str, Any]:
+            return {f"{mode}_color": [255 if i == index else 0 for i in range(count)]}
+
+        rgb = old["rgb"] if old and leds == LEDS_WHITE else []
+        white = old["white"] if old and leds == LEDS_RGB else []
+        factor = 1.0
+        if rgb or white:
+            reference, led = (1, rgb[1]) if rgb else (3, white[0])
+            factor = await self._setup_change(
+                only(reference) | {ATTR_BRIGHTNESS: 255}, led["xyz"][1], dark
+            )
+
+        measured = {}
+        first, last = {LEDS_RGB: (0, 3), LEDS_WHITE: (3, count)}.get(leds, (0, count))
+        for index in range(first, last):
             curve = []
             for step in reversed(CURVE_STEPS):
                 xyz = await self._measure(
-                    {f"{mode}_color": color, ATTR_BRIGHTNESS: round(255 * step)},
+                    only(index) | {ATTR_BRIGHTNESS: round(255 * step)},
                     dark,
                     need_signal=step == 1.0,
                 )
@@ -414,60 +506,92 @@ class CalibratedLight(LightEntity, RestoreEntity):
                     full = xyz
                 # Total signal rather than Y, which is weak for blue.
                 curve.append([round(255 * step) / 255, min(1.0, sum(xyz) / sum(full))])
-            channels.append({"xyz": full, "curve": curve[::-1]})
+            measured[index] = {"xyz": [v * factor for v in full], "curve": curve[::-1]}
+        rgb = rgb or [measured[i] for i in range(3) if i in measured]
+        white = white or [measured[i] for i in range(3, count) if i in measured]
 
-        together = await self._measure(
-            {f"{mode}_color": [255] * count, ATTR_BRIGHTNESS: 255}, dark
-        )
-        expected = [sum(c["xyz"][i] for c in channels) for i in range(3)]
-        mix_error = color_error(xyz_to_xy(together), xyz_to_xy(expected))
         whites_mix = True
-        if mix_error > MAX_MIX_ERROR and not force:
-            if count == 3:
-                return None
-            # Typically the white LEDs switch off when a color LED is on. Mix every
-            # color from red, green and blue, which do work together.
-            whites_mix = False
+        if len(rgb) + len(white) == count and not force:
+            together = await self._measure(
+                {f"{mode}_color": [255] * count, ATTR_BRIGHTNESS: 255}, dark
+            )
+            expected = [sum(led["xyz"][i] for led in rgb + white) for i in range(3)]
+            if color_error(xyz_to_xy(together), xyz_to_xy(expected)) > MAX_MIX_ERROR:
+                if count == 3:
+                    return None
+                # Typically the white LEDs switch off when a color LED is on. Then only
+                # red, green and blue can be mixed.
+                whites_mix = False
         return {
             "method": "channels",
             "mode": mode,
-            "channels": channels,
+            "rgb": rgb,
+            "white": white,
             "whites_mix": whites_mix,
         }
 
-    async def _measure_colors(self, dark: Vec) -> dict:
-        colors: list[Vec] = []
-        whites: list[Vec] = []
-        if color_supported(self._source_modes):
+    async def _measure_colors(self, dark: Vec, leds: str, old: dict | None) -> dict:
+        profile = old or {
+            "method": "colors",
+            "colors": [],
+            "color_curve": [],
+            "whites": [],
+            "white_curve": [],
+        }
+        factor = 1.0
+        if leds == LEDS_WHITE and profile["colors"]:
+            x, y, _, _, before = profile["colors"][0]
+            factor = await self._setup_change(
+                self._uncorrected((x, y), None, 255), before, dark
+            )
+        elif leds == LEDS_RGB and profile["whites"]:
+            kelvin, _, _, before = profile["whites"][len(profile["whites"]) // 2]
+            factor = await self._setup_change(
+                self._uncorrected(None, kelvin, 255), before, dark
+            )
+
+        new: dict[str, list[Vec]] = {}
+        if leds != LEDS_WHITE and color_supported(self._source_modes):
             requests = [(0, 0)]
             requests += [(hue, 25) for hue in range(0, 360, 60)]
             requests += [(hue, 50) for hue in range(0, 360, 30)]
             requests += [(hue, 75) for hue in range(0, 360, 30)]
             requests += [(hue, 100) for hue in range(0, 360, 20)]
+            colors = []
             for hs in requests:
                 xy = color_util.color_hs_to_xy(*hs)
                 xyz = await self._measure(self._uncorrected(xy, None, 255), dark)
-                colors.append([*xy, *xyz_to_xy(xyz), xyz[1]])
-        if color_temp_supported(self._source_modes):
+                colors.append([*xy, *xyz_to_xy(xyz), xyz[1] * factor])
+            new["colors"] = colors
+            new["color_curve"] = await self._measure_curve(
+                (colors[0][0], colors[0][1]), None, colors[0][4] / factor, dark
+            )
+        if leds != LEDS_RGB and self._has_white_leds:
             low, high = self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin
+            whites = []
             for step in range(7):
                 kelvin = round(low + (high - low) * step / 6)
                 xyz = await self._measure(self._uncorrected(None, kelvin, 255), dark)
-                whites.append([kelvin, *xyz_to_xy(xyz), xyz[1]])
+                whites.append([kelvin, *xyz_to_xy(xyz), xyz[1] * factor])
+            new["whites"] = whites
+            middle = whites[len(whites) // 2]
+            new["white_curve"] = await self._measure_curve(
+                None, middle[0], middle[3] / factor, dark
+            )
+        return profile | new
 
-        if whites:
-            kelvin, full = whites[len(whites) // 2][0], whites[len(whites) // 2][3]
-            request = (None, kelvin)
-        else:
-            request, full = ((colors[0][0], colors[0][1]), None), colors[0][4]
+    async def _measure_curve(
+        self, xy: tuple[float, float] | None, kelvin: int | None, full: float, dark: Vec
+    ) -> list[Vec]:
+        """How a lamp's output follows its brightness setting."""
         curve = [[1.0, 1.0]]
         for step in CURVE_STEPS[:-1]:
             brightness = round(255 * step)
             xyz = await self._measure(
-                self._uncorrected(*request, brightness), dark, need_signal=False
+                self._uncorrected(xy, kelvin, brightness), dark, need_signal=False
             )
             curve.append([brightness / 255, min(1.0, xyz[1] / full)])
-        return {"method": "colors", "colors": colors, "whites": whites, "curve": curve}
+        return curve
 
     async def async_verify(self) -> dict[str, Any]:
         """Measure some colors with and without the correction."""
@@ -482,6 +606,13 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 for h, s in ((0, 60), (35, 70), (120, 50), (210, 50), (280, 50))
             ]
 
+        if self._model is not None:
+            targets = [t for t in targets if self._is_calibrated(t[1])]
+        if not targets:
+            raise HomeAssistantError(
+                "Nothing to check yet. This light also needs its RGB LEDs calibrated"
+            )
+
         async def measure(dark: Vec) -> list[dict[str, Any]]:
             rows = []
             for name, xy, kelvin in targets:
@@ -490,8 +621,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 for key, build in (("before", self._uncorrected), ("after", self._command)):
                     xyz = await self._measure(build(xy, kelvin, 200), dark)
                     row[key] = round(color_error(xyz_to_xy(xyz), goal), 4)
-                if self._model is not None:
-                    wanted = self._goal_luminance(xy, kelvin, 200)
+                if (wanted := self._goal_luminance(xy, kelvin, 200)) is not None:
                     row["brightness_error_percent"] = round(100 * (xyz[1] / wanted - 1), 1)
                 rows.append(row)
             return rows

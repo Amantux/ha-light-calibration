@@ -189,6 +189,79 @@ async def compare_brightness(hass, source, align):
     return average[1] > 0.15 or alone < matched * 1.2 or error > 0.01
 
 
+async def calibrate_parts(hass, source, name):
+    """Calibrate RGB and white separately, with the sensor moved in between."""
+    call, failed = hass.services.async_call, False
+    data = hass.data["light_calibration"]
+    for lamp in [x for x in LAMPS if x.name == name]:
+        flow = await hass.config_entries.flow.async_init(
+            "light_calibration", context={"source": "user"},
+            data={"source": lamp.entity_id, "align": "both", "brightness_group": ""})
+        await hass.async_block_till_done()
+        fixed = next(s.entity_id for s in hass.states.async_all("light")
+                     if s.attributes.get("source") == lamp.entity_id)
+
+        async def show():
+            rows = []
+            for _, request, goal in GOALS:
+                await call("light", "turn_on", {"entity_id": fixed, **request, "brightness": 200},
+                           blocking=True)
+                xyz = cm.spectrum_to_xyz(lamp.spectrum)
+                rows.append((cm.color_error(cm.xyz_to_xy(xyz), goal), xyz[1]))
+            return rows
+
+        def mean(rows):
+            return sum(r[0] for r in rows) / len(rows)
+
+        async def calibrate(leds, distance):
+            source["light"] = lambda w: lamp.spectrum(w) * distance
+            await call("light_calibration", "calibrate", {"entity_id": fixed, "leds": leds},
+                       blocking=True)
+
+        async def restart(profile):
+            data.profiles[flow["result"].entry_id] = profile
+            await hass.config_entries.async_reload(flow["result"].entry_id)
+            await hass.async_block_till_done()
+
+        raw = await show()
+        await calibrate("all", 1.0)
+        full = await show()
+        results = {}
+        for first, second in (("rgb", "white"), ("white", "rgb")):
+            await restart(None)
+            await calibrate(first, 1.0)
+            one = await show()
+            untouched = one[:3] if first == "rgb" else one[3:]
+            same = untouched == (raw[:3] if first == "rgb" else raw[3:])
+            await calibrate(second, 0.6)  # the sensor is now further away
+            both = await show()
+            light = max(abs(p[1] / q[1] - 1) for p, q in zip(both, full))
+            results[first] = (one, both)
+            print(f"parts: {lamp.name} {first} first: whites {mean(raw[:3]):.4f} -> {mean(one[:3]):.4f}"
+                  f" -> {mean(both[:3]):.4f}, colors {mean(raw[3:]):.4f} -> {mean(one[3:]):.4f}"
+                  f" -> {mean(both[3:]):.4f}; other part untouched {same};"
+                  f" all at once {mean(full):.4f}; light differs up to {light:.0%}")
+            failed |= not same or mean(both) > mean(full) + 0.003 or light > 0.1
+
+        # A calibration saved by version 0.3 must give the same light.
+        new = data.profiles[flow["result"].entry_id]
+        if new["method"] == "channels":
+            old = {"method": "channels", "mode": new["mode"], "whites_mix": new["whites_mix"],
+                   "channels": new["rgb"] + new["white"]}
+            expected = results["white"][1]
+        else:
+            old = {"method": "colors", "colors": new["colors"], "whites": new["whites"],
+                   "curve": new["white_curve"]}
+            expected = None
+        await restart(old)
+        upgraded = await show()
+        ok = upgraded == expected if expected else mean(upgraded) <= mean(full) + 0.003
+        print(f"parts: {lamp.name} calibration from version 0.3 still works: {ok}")
+        failed |= not ok
+        await call("light", "turn_off", {"entity_id": fixed}, blocking=True)
+    return failed
+
+
 async def main():
     config = Path(tempfile.mkdtemp())
     shutil.copytree(ROOT / "custom_components", config / "custom_components")
@@ -234,6 +307,13 @@ async def main():
     if sys.argv[1:] in (["brightness"], ["brightness_only"]):
         try:
             return await compare_brightness(hass, source, "both" if sys.argv[1] == "brightness" else "brightness")
+        finally:
+            task.cancel()
+            await hass.async_stop(force=True)
+
+    if sys.argv[1:2] == ["parts"]:
+        try:
+            return await calibrate_parts(hass, source, sys.argv[2])
         finally:
             task.cancel()
             await hass.async_stop(force=True)

@@ -22,6 +22,12 @@ calibrate:
       integration: light_calibration
       domain: light
   fields:
+    leds:
+      default: all
+      selector:
+        select:
+          options: [all, rgb, white]
+          translation_key: leds
     method:
       default: auto
       selector:

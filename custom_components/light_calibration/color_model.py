@@ -177,6 +177,8 @@ def bands_to_xyz(readings: Vec, gains: Vec) -> Vec:
 MAX_WHITE_ERROR = 0.012
 # But not if it costs more brightness than this: color LEDs are often much weaker.
 MIN_WHITE_BRIGHTNESS = 0.5
+# Errors this close together cannot be told apart by eye.
+SAME_COLOR = 0.001
 
 
 def _clean_curve(curve) -> list[tuple[float, float]]:
@@ -207,34 +209,36 @@ def _lookup(points, value: float, key: int) -> float:
 class ChannelModel:
     """A lamp whose LEDs can be driven one at a time.
 
-    channels: for each LED, {"xyz": full-power color, "curve": [[drive, output], ...]}
-    with drive and output both 0..1. The first three are red, green and blue.
+    rgb and white list the measured LEDs, and either may be empty. Each LED is
+    {"xyz": full-power color, "curve": [[drive, output], ...]}, both 0..1.
     whites_mix: False if the white LEDs switch off whenever a color LED is on.
     """
 
-    def __init__(self, channels: list[dict], whites_mix: bool = True) -> None:
-        self._all_channels = channels
-        self._all_curves = [_clean_curve(c["curve"]) for c in channels]
+    def __init__(self, rgb: list[dict], white: list[dict], whites_mix: bool = True) -> None:
+        self.rgb, self.white = rgb, white
         self._whites_mix = whites_mix
-        # The channels that corrected colors are mixed from.
-        self.channels = channels if whites_mix else channels[:3]
-        self._curves = self._all_curves[: len(self.channels)]
-        # A neutral color inside the gamut, used to pull in unreachable colors.
-        reachable = [sum(c["xyz"][i] for c in self.channels) for i in range(3)]
-        self._anchor = xyz_to_xy(reachable)
-        self._solved: dict[tuple[float, float], tuple[Vec, float]] = {}
+        # One slot per LED in the order lamps expect, with gaps for unmeasured ones.
+        self._leds: list[dict | None] = [*(rgb or [None] * 3), *white]
+        self._curves = [_clean_curve(led["curve"]) if led else None for led in self._leds]
+        self._mixable = range(0 if not rgb else len(self._leds) if whites_mix else 3)
+        if rgb:
+            # A neutral color inside the gamut, used to pull in unreachable colors.
+            self._anchor = xyz_to_xy(
+                [sum(self._leds[c]["xyz"][i] for c in self._mixable) for i in range(3)]
+            )
+        self._solved: dict[tuple, tuple[Vec, float]] = {}
 
     def _mix(self, xy: tuple[float, float]) -> tuple[Vec, float] | None:
         """Brightest LED mix for a color and its luminance, or None if unreachable."""
         target = xy_to_xyz(xy)
         best, best_score = None, 0.0
-        for trio in combinations(range(len(self.channels)), 3):
-            matrix = [[self.channels[c]["xyz"][axis] for c in trio] for axis in range(3)]
+        for trio in combinations(self._mixable, 3):
+            matrix = [[self._leds[c]["xyz"][axis] for c in trio] for axis in range(3)]
             levels = _solve(matrix, target)
             if levels is None or min(levels) < -1e-6 or max(levels) <= 0:
                 continue
             peak = max(levels)
-            mix = [0.0] * len(self.channels)
+            mix = [0.0] * len(self._leds)
             for channel, level in zip(trio, levels, strict=True):
                 mix[channel] = max(0.0, level) / peak
             # 1/peak is the luminance reached with the strongest LED at full power.
@@ -242,10 +246,8 @@ class ChannelModel:
                 best, best_score = mix, 1 / peak
         return None if best is None else (best, best_score)
 
-    def _solve_color(self, xy: tuple[float, float]) -> tuple[Vec, float]:
+    def _mix_nearest(self, xy: tuple[float, float]) -> tuple[Vec, float]:
         """The mix for a color, or for the closest reachable color towards white."""
-        if xy in self._solved:
-            return self._solved[xy]
         mix = self._mix(xy)
         if mix is None:
             low, high = 0.0, 1.0  # share of the anchor color mixed in
@@ -259,33 +261,67 @@ class ChannelModel:
                     high, mix = mid, trial
         if mix is None:
             raise ValueError("The measured channels cannot be mixed")
-        if len(self._solved) > 500:
-            self._solved.clear()
-        self._solved[xy] = mix
         return mix
+
+    def _mix_whites(self, xy: tuple[float, float]) -> tuple[float, Vec, float]:
+        """(error, mix, luminance) closest to xy using only the white LEDs."""
+        first, last = self.white[0]["xyz"], self.white[-1]["xyz"]
+        best = (float("inf"), [], 0.0)
+        for step in range(101):
+            share = step / 100
+            peak = max(share, 1 - share)
+            a, b = (1 - share) / peak, share / peak
+            xyz = [a * p + b * q for p, q in zip(first, last, strict=True)]
+            error = color_error(xyz_to_xy(xyz), xy)
+            if error < best[0]:
+                best = (error, [0.0, 0.0, 0.0, a, b], xyz[1])
+        return best
+
+    def _solve_color(self, xy: tuple[float, float], white: bool) -> tuple[Vec, float]:
+        key = (xy, white)
+        if key not in self._solved:
+            if len(self._solved) > 500:
+                self._solved.clear()
+            self._solved[key] = self._choose(xy, white)
+        return self._solved[key]
+
+    def _choose(self, xy: tuple[float, float], white: bool) -> tuple[Vec, float]:
+        separate = not self.rgb or not self._whites_mix
+        if white and separate and len(self.white) == 2:
+            # The white LEDs work alone here, so weigh them against the color LEDs.
+            error, mix, luminance = self._mix_whites(xy)
+            if not self.rgb or error <= MAX_WHITE_ERROR:
+                return mix, luminance
+            color = self._mix_nearest(xy)
+            if color[1] < MIN_WHITE_BRIGHTNESS * luminance:
+                return mix, luminance
+            return color
+        return self._mix_nearest(xy)
 
     def max_luminance(self, xy: tuple[float, float], white: bool = False) -> float:
         """Luminance of a color at full power, in sensor units."""
-        return self._solve_color(xy)[1]
+        return self._solve_color(xy, white)[1]
 
-    def drive(self, xy: tuple[float, float], level: float) -> Vec:
+    def drive(self, xy: tuple[float, float], white: bool, level: float) -> Vec:
         """Channel drives (0..1) for a color at a share (0..1) of its full output."""
-        mix, _ = self._solve_color(xy)
+        mix, _ = self._solve_color(xy, white)
         return [
-            _lookup(curve, share * level, 1)
+            _lookup(curve, share * level, 1) if curve else 0.0
             for curve, share in zip(self._curves, mix, strict=True)
         ]
 
-    def luminance(self, drives: Vec) -> float:
-        """Luminance of any set of drives (0..1), in sensor units."""
+    def luminance(self, drives: Vec) -> float | None:
+        """Luminance of any drives (0..1), or None if it needs an unmeasured LED."""
         if not self._whites_mix and max(drives[:3]) > 0:
             drives = drives[:3]
-        return sum(
-            _lookup(curve, drive, 0) * channel["xyz"][1]
-            for curve, drive, channel in zip(
-                self._all_curves, drives, self._all_channels, strict=False
-            )
-        )
+        total = 0.0
+        for index, drive in enumerate(drives):
+            if drive <= 0:
+                continue
+            if index >= len(self._leds) or self._leds[index] is None:
+                return None
+            total += _lookup(self._curves[index], drive, 0) * self._leds[index]["xyz"][1]
+        return total
 
     def dimming(self, drives: Vec, luminance: float) -> float:
         """Factor (0..1) to scale drives by so that they give a luminance."""
@@ -304,13 +340,19 @@ class ColorBoxModel:
 
     colors: [[requested x, y, measured x, y, luminance], ...]
     whites: [[requested kelvin, measured x, y, luminance], ...]
-    curve: [[brightness, output], ...], both 0..1
+    Either may be empty. Each has its own curve: [[brightness, output], ...], both 0..1.
     """
 
-    def __init__(self, colors: list[Vec], whites: list[Vec], curve: list[Vec]) -> None:
+    def __init__(
+        self,
+        colors: list[Vec],
+        whites: list[Vec],
+        color_curve: list[Vec],
+        white_curve: list[Vec],
+    ) -> None:
         self.colors = colors
         self.whites = sorted(whites)
-        self._curve = _clean_curve(curve)
+        self._curves = {"xy": _clean_curve(color_curve), "kelvin": _clean_curve(white_curve)}
         self._requests: dict[tuple, tuple[str, Any, float]] = {}
 
     def _fit(self, xy: tuple[float, float], columns: tuple[int, ...]) -> Vec:
@@ -361,14 +403,17 @@ class ColorBoxModel:
 
     def _find_white(self, xy: tuple[float, float]) -> tuple[float, int, float]:
         """(error, kelvin to ask for, full luminance) closest to xy."""
-        best = (float("inf"), 0, 0.0)
+        options = []
         for a, b in zip(self.whites, self.whites[1:] or self.whites, strict=False):
             for step in range(21):
                 kelvin, x, y, luminance = (
                     p + (q - p) * step / 20 for p, q in zip(a, b, strict=True)
                 )
-                best = min(best, (color_error((x, y), xy), round(kelvin), luminance))
-        return best
+                options.append((color_error((x, y), xy), round(kelvin), luminance))
+        # Several settings can be equally close, so take the brightest of those. That
+        # also keeps sensor noise from changing the choice between calibrations.
+        limit = min(options)[0] + SAME_COLOR
+        return max((o for o in options if o[0] <= limit), key=lambda o: o[2])
 
     def request(self, xy: tuple[float, float], white: bool) -> tuple[str, Any, float]:
         """("kelvin" or "xy", value to ask for, full luminance) to show xy."""
@@ -411,6 +456,6 @@ class ColorBoxModel:
                 return a[3] + (b[3] - a[3]) * (kelvin - a[0]) / (b[0] - a[0])
         return self.whites[-1][3]
 
-    def brightness(self, level: float) -> float:
+    def brightness(self, level: float, kind: str) -> float:
         """Brightness to ask for (0..1) to get a share (0..1) of full output."""
-        return _lookup(self._curve, level, 1)
+        return _lookup(self._curves[kind], level, 1)

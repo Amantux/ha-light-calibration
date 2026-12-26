@@ -27,6 +27,7 @@ Aim the sensor at the white card, shielded from the ESP32's own LEDs. Run these 
    `light_calibration.calibrate_sensor` with the 415nm sensor and the bulb's temperature.
 2. **Each lamp.** Let it warm up for 10 minutes or more, then light the card with only that
    lamp. Run `light_calibration.calibrate` on the *calibrated* light. Allow 2 to 5 minutes.
+   To measure only some of the LEDs, set **LEDs** to *RGB only* or *White (CCW) only*. See below.
 3. **Check.** Run `light_calibration.verify` to see the color error before and after.
    About 0.003 is just visible side by side.
 
@@ -35,6 +36,21 @@ don't change the sensor's `gain` between them. Color doesn't depend on this, but
 
 Then use the calibrated lights in dashboards, scenes and automations, not the originals.
 If you calibrate the sensor again, calibrate every lamp again too.
+
+## Calibrating RGB and white separately
+
+You can measure the RGB and white (CCW) LEDs in separate runs, or redo just one of them:
+
+- The part you leave out keeps its earlier calibration. If it has none, it stays uncorrected
+  and isn't matched in brightness.
+- The sensor may move between the two runs. The lamp's other LEDs are measured briefly to
+  convert the new readings, so don't recalibrate the sensor or change its `gain` in between.
+- On RGBW lamps with a single white LED, whites are corrected only once both parts are done,
+  because that LED needs the RGB LEDs to change its color.
+- *Brightness only* needs both parts on RGBW and RGBWW lamps.
+
+If a lamp can't mix RGB and white, its white LEDs make the whites, unless they are visibly
+tinted and the RGB LEDs can fix that while keeping at least half the brightness.
 
 ## Choosing what to align
 

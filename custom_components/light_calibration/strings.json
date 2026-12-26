@@ -41,6 +41,10 @@
       "name": "Calibrate light",
       "description": "Measures the light and stores its correction. The room must be dark and the sensor aimed at a white card lit by this light.",
       "fields": {
+        "leds": {
+          "name": "LEDs",
+          "description": "Measure everything, or only the RGB or white (CCW) LEDs. The part you leave out keeps its earlier calibration."
+        },
         "method": {
           "name": "Method",
           "description": "Auto drives each LED if the light allows it, otherwise it measures a grid of colors."
@@ -72,6 +76,13 @@
         "both": "Color and brightness",
         "color": "Color only",
         "brightness": "Brightness only"
+      }
+    },
+    "leds": {
+      "options": {
+        "all": "RGB and white",
+        "rgb": "RGB only",
+        "white": "White (CCW) only"
       }
     }
   }
