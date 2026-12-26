@@ -25,6 +25,10 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er, selector
 
 from .const import (
+    ALIGN_BOTH,
+    ALIGN_BRIGHTNESS,
+    ALIGN_COLOR,
+    CONF_ALIGN,
     CONF_BRIGHTNESS_GROUP,
     CONF_MAX_KELVIN,
     CONF_MIN_KELVIN,
@@ -37,17 +41,26 @@ from .const import (
 )
 
 
-def _group_field(value: str) -> dict:
-    """An optional text field, which may be cleared to turn matching off."""
+def _option_fields(align: str, group: str) -> dict:
+    """What to align. The group may be cleared to turn brightness matching off."""
     return {
+        vol.Required(CONF_ALIGN, default=align): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[ALIGN_BOTH, ALIGN_COLOR, ALIGN_BRIGHTNESS],
+                translation_key=CONF_ALIGN,
+            )
+        ),
         vol.Optional(
-            CONF_BRIGHTNESS_GROUP, description={"suggested_value": value}
-        ): selector.TextSelector()
+            CONF_BRIGHTNESS_GROUP, description={"suggested_value": group}
+        ): selector.TextSelector(),
     }
 
 
-def _group_options(user_input: dict[str, Any]) -> dict[str, str]:
-    return {CONF_BRIGHTNESS_GROUP: user_input.get(CONF_BRIGHTNESS_GROUP, "").strip()}
+def _options(user_input: dict[str, Any]) -> dict[str, str]:
+    return {
+        CONF_ALIGN: user_input[CONF_ALIGN],
+        CONF_BRIGHTNESS_GROUP: user_input.get(CONF_BRIGHTNESS_GROUP, "").strip(),
+    }
 
 
 class LightCalibrationConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -88,7 +101,7 @@ class LightCalibrationConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_MAX_KELVIN: attributes.get(ATTR_MAX_COLOR_TEMP_KELVIN)
                         or DEFAULT_MAX_KELVIN,
                     },
-                    options=_group_options(user_input),
+                    options=_options(user_input),
                 )
         return self.async_show_form(
             step_id="user",
@@ -97,7 +110,7 @@ class LightCalibrationConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Required(CONF_SOURCE): selector.EntitySelector(
                         selector.EntitySelectorConfig(domain="light")
                     ),
-                    **_group_field(DEFAULT_BRIGHTNESS_GROUP),
+                    **_option_fields(ALIGN_BOTH, DEFAULT_BRIGHTNESS_GROUP),
                 }
             ),
             errors=errors,
@@ -105,14 +118,15 @@ class LightCalibrationConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class LightCalibrationOptionsFlow(OptionsFlowWithReload):
-    """Change which lamps this one matches in brightness."""
+    """Change what is aligned, and with which lamps."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         if user_input is not None:
-            return self.async_create_entry(data=_group_options(user_input))
-        group = self.config_entry.options.get(CONF_BRIGHTNESS_GROUP, "")
-        return self.async_show_form(
-            step_id="init", data_schema=vol.Schema(_group_field(group))
+            return self.async_create_entry(data=_options(user_input))
+        options = self.config_entry.options
+        fields = _option_fields(
+            options.get(CONF_ALIGN, ALIGN_BOTH), options.get(CONF_BRIGHTNESS_GROUP, "")
         )
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))

@@ -209,13 +209,18 @@ class ChannelModel:
 
     channels: for each LED, {"xyz": full-power color, "curve": [[drive, output], ...]}
     with drive and output both 0..1. The first three are red, green and blue.
+    whites_mix: False if the white LEDs switch off whenever a color LED is on.
     """
 
-    def __init__(self, channels: list[dict]) -> None:
-        self.channels = channels
-        self._curves = [_clean_curve(c["curve"]) for c in channels]
+    def __init__(self, channels: list[dict], whites_mix: bool = True) -> None:
+        self._all_channels = channels
+        self._all_curves = [_clean_curve(c["curve"]) for c in channels]
+        self._whites_mix = whites_mix
+        # The channels that corrected colors are mixed from.
+        self.channels = channels if whites_mix else channels[:3]
+        self._curves = self._all_curves[: len(self.channels)]
         # A neutral color inside the gamut, used to pull in unreachable colors.
-        reachable = [sum(c["xyz"][i] for c in channels) for i in range(3)]
+        reachable = [sum(c["xyz"][i] for c in self.channels) for i in range(3)]
         self._anchor = xyz_to_xy(reachable)
         self._solved: dict[tuple[float, float], tuple[Vec, float]] = {}
 
@@ -271,12 +276,27 @@ class ChannelModel:
             for curve, share in zip(self._curves, mix, strict=True)
         ]
 
-    def predict(self, drives: Vec) -> Vec:
-        levels = [_lookup(c, d, 0) for c, d in zip(self._curves, drives, strict=True)]
-        return [
-            sum(lv * c["xyz"][i] for lv, c in zip(levels, self.channels, strict=True))
-            for i in range(3)
-        ]
+    def luminance(self, drives: Vec) -> float:
+        """Luminance of any set of drives (0..1), in sensor units."""
+        if not self._whites_mix and max(drives[:3]) > 0:
+            drives = drives[:3]
+        return sum(
+            _lookup(curve, drive, 0) * channel["xyz"][1]
+            for curve, drive, channel in zip(
+                self._all_curves, drives, self._all_channels, strict=False
+            )
+        )
+
+    def dimming(self, drives: Vec, luminance: float) -> float:
+        """Factor (0..1) to scale drives by so that they give a luminance."""
+        low, high = 0.0, 1.0
+        for _ in range(16):
+            mid = (low + high) / 2
+            if self.luminance([d * mid for d in drives]) < luminance:
+                low = mid
+            else:
+                high = mid
+        return high
 
 
 class ColorBoxModel:
@@ -337,9 +357,7 @@ class ColorBoxModel:
                 best, best_error = trial, error
             else:
                 step /= 2
-        measured = [c[4] for c in self.colors]
-        luminance = min(max(self._fit(best, (4,))[0], min(measured)), max(measured))
-        return best_error, best, luminance
+        return best_error, best, self.color_luminance(best)
 
     def _find_white(self, xy: tuple[float, float]) -> tuple[float, int, float]:
         """(error, kelvin to ask for, full luminance) closest to xy."""
@@ -379,6 +397,19 @@ class ColorBoxModel:
     def max_luminance(self, xy: tuple[float, float], white: bool = False) -> float:
         """Luminance of a color at full power, in sensor units."""
         return self.request(xy, white)[2]
+
+    def color_luminance(self, xy: tuple[float, float]) -> float:
+        """Full luminance when the lamp is asked for xy without correction."""
+        measured = [c[4] for c in self.colors]
+        return min(max(self._fit(xy, (4,))[0], min(measured)), max(measured))
+
+    def white_luminance(self, kelvin: float) -> float:
+        """Full luminance when the lamp is asked for a temperature without correction."""
+        kelvin = min(max(kelvin, self.whites[0][0]), self.whites[-1][0])
+        for a, b in zip(self.whites, self.whites[1:], strict=False):
+            if kelvin <= b[0] and b[0] > a[0]:
+                return a[3] + (b[3] - a[3]) * (kelvin - a[0]) / (b[0] - a[0])
+        return self.whites[-1][3]
 
     def brightness(self, level: float) -> float:
         """Brightness to ask for (0..1) to get a share (0..1) of full output."""

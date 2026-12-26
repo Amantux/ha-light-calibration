@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import timedelta
 
 from homeassistant.core import HomeAssistant
@@ -12,8 +13,6 @@ from homeassistant.util import dt as dt_util
 
 from .color_model import (
     BANDS,
-    ChannelModel,
-    ColorBoxModel,
     Vec,
     bands_to_xyz,
     sensor_gains,
@@ -26,6 +25,9 @@ SATURATED = 60000
 MIN_SIGNAL = 100
 
 
+type LuminanceFunction = Callable[[tuple[float, float] | None, int | None], float | None]
+
+
 class CalibrationData:
     """Sensor correction and lamp profiles, shared by every calibrated light."""
 
@@ -35,8 +37,9 @@ class CalibrationData:
         self.sensors: list[str] = []
         self.gains: Vec = []
         self.profiles: dict[str, dict] = {}
-        # Brightness group and lamp model of every loaded, calibrated light.
-        self.models: dict[str, tuple[str, ChannelModel | ColorBoxModel]] = {}
+        # For every light that takes part in brightness matching: its group, and a
+        # function giving its full luminance for a color (None if it can't show colors).
+        self.members: dict[str, tuple[str, LuminanceFunction]] = {}
         self._store: Store[dict] = Store(hass, 1, DOMAIN)
 
     async def async_load(self) -> None:
@@ -102,14 +105,12 @@ class CalibrationData:
         return bands_to_xyz(net, self.gains)
 
     def shared_luminance(
-        self, group: str, xy: tuple[float, float], white: bool
+        self, group: str, xy: tuple[float, float] | None, kelvin: int | None
     ) -> float | None:
         """Luminance every lamp in a group can reach for a color."""
         limits = [
-            model.max_luminance(xy, white)
-            for name, model in list(self.models.values())
+            full_luminance(xy, kelvin)
+            for name, full_luminance in list(self.members.values())
             if name == group
-            # A lamp with only white LEDs says nothing about how bright a color can be.
-            and (white or isinstance(model, ChannelModel) or model.colors)
         ]
-        return min(limits, default=None)
+        return min((limit for limit in limits if limit is not None), default=None)

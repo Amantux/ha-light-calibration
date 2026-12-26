@@ -114,25 +114,34 @@ GOALS += [(f"hs{h},{s}", {"hs_color": [h, s]}, color_util.color_hs_to_xy(h, s))
           for h, s in ((0, 60), (35, 70), (120, 50), (210, 50), (280, 50))]
 
 
-async def compare_brightness(hass, source):
+async def compare_brightness(hass, source, align):
     """Put lamps in one group and compare their true luminance for the same request."""
     call, spread = hass.services.async_call, lambda v: max(v) / min(v) - 1
-    lamps, copies = [x for x in LAMPS if x.name in ("a_rgbww", "b_rgbww", "d_bulb", "f_whites")], []
+    lamps, copies = [x for x in LAMPS if x.name in (
+        "a_rgbww", "e_interlock" if align == "brightness" else "b_rgbww", "d_bulb", "f_whites")], []
     # Real lamps differ much more in strength than in color.
     for lamp, power in zip(lamps, (1.0, 2.2, 0.6, 1.5)):
         lamp.leds = [lambda w, f=f, p=power: p * f(w) for f in lamp.leds]
     for lamp in lamps:
         flow = await hass.config_entries.flow.async_init(
             "light_calibration", context={"source": "user"},
-            data={"source": lamp.entity_id, "brightness_group": "Home"})
+            data={"source": lamp.entity_id, "align": align, "brightness_group": "Home"})
         await hass.async_block_till_done()
         copies.append((flow["result"], next(
             s.entity_id for s in hass.states.async_all("light")
             if s.attributes.get("source") == lamp.entity_id)))
 
+    steps = [[] for _ in lamps]  # brightness (1..255) each lamp was last asked for
+    colors = [[] for _ in lamps]  # true color of every request, per lamp
+
     async def luminance(index, data):
         await call("light", "turn_on", {"entity_id": copies[index][1], **data}, blocking=True)
-        return cm.spectrum_to_xyz(lamps[index].spectrum)[1]
+        xyz = cm.spectrum_to_xyz(lamps[index].spectrum)
+        colors[index].append(cm.xyz_to_xy(xyz))
+        steps[index].append(lamps[index]._attr_brightness)
+        return xyz[1]
+
+    coarse = set()  # requests too dim for a lamp's 255 brightness steps to match
 
     async def compare():
         rows = {}
@@ -140,28 +149,44 @@ async def compare_brightness(hass, source):
             members = range(4) if "color_temp_kelvin" in data else range(3)
             for b in (255, 128, 40):
                 rows[name, b] = [await luminance(i, {**data, "brightness": b}) for i in members]
+                if min(steps[i][-1] for i in members) < 5:
+                    coarse.add((name, b))
         return rows
 
     before = await compare()
+    colors_before, colors = colors, [[] for _ in lamps]
     for (_, entity_id), lamp in zip(copies, lamps):
         source["light"] = lamp.spectrum
         await call("light_calibration", "calibrate", {"entity_id": entity_id}, blocking=True)
+    coarse.clear()
     after = await compare()
     print("\nbrightness: brightest lamp compared with dimmest, before -> after")
     for key, values in after.items():
-        print(f"   {key[0]:>9} @{key[1]:<3} +{spread(before[key]):.0%} -> +{spread(values):.0%}")
-    average = [sum(map(spread, x.values())) / len(x) for x in (before, after)]
-    print(f"brightness: average difference {average[0]:.0%} -> {average[1]:.0%}")
+        print(f"   {key[0]:>9} @{key[1]:<3} +{spread(before[key]):.0%} -> +{spread(values):.0%}"
+              f"{'  (under 5 of 255 steps, not counted)' if key in coarse else ''}")
+    counted = [key for key in after if key not in coarse]
+    average = [sum(spread(x[key]) for key in counted) / len(counted) for x in (before, after)]
+    print(f"brightness: average difference {average[0]:.0%} -> {average[1]:.0%}"
+          f" over {len(counted)} of {len(after)} requests")
 
-    # Leaving the group must give a strong lamp its full output back.
-    entry = copies[1][0]
-    matched = await luminance(1, {"color_temp_kelvin": 4000, "brightness": 255})
+    shift = max(cm.color_error(p, q) for x, y in zip(colors_before, colors) for p, q in zip(x, y))
+    print(f"brightness: aligning {align}, largest color change {shift:.4f}")
+    if align == "brightness":
+        # The color must be left as it was. Whites on RGBWW lamps move slightly, because
+        # Home Assistant does not publish those lamps' white range.
+        return average[1] > 0.15 or shift > 0.015
+
+    # Color only must give a strong lamp its full output back, still color corrected.
+    entry, goal = copies[1][0], {"color_temp_kelvin": 4000, "brightness": 255}
+    matched = await luminance(1, goal)
     form = await hass.config_entries.options.async_init(entry.entry_id)
-    await hass.config_entries.options.async_configure(form["flow_id"], {})
+    await hass.config_entries.options.async_configure(
+        form["flow_id"], {"align": "color", "brightness_group": "Home"})
     await hass.async_block_till_done()
-    alone = await luminance(1, {"color_temp_kelvin": 4000, "brightness": 255})
-    print(f"brightness: lamp b at full, in the group {matched:.1f}, on its own {alone:.1f}")
-    return average[1] > 0.15 or alone < matched * 1.2
+    alone = await luminance(1, goal)
+    error = cm.color_error(colors[1][-1], cm.kelvin_to_xy(4000))
+    print(f"color only: lamp b at full {matched:.1f} -> {alone:.1f}, color error {error:.4f}")
+    return average[1] > 0.15 or alone < matched * 1.2 or error > 0.01
 
 
 async def main():
@@ -206,9 +231,9 @@ async def main():
         await call("light", "turn_on", {"entity_id": entity_id, **data}, blocking=True)
         return cm.color_error(cm.xyz_to_xy(cm.spectrum_to_xyz(lamp.spectrum)), goal)
 
-    if sys.argv[1:] == ["brightness"]:
+    if sys.argv[1:] in (["brightness"], ["brightness_only"]):
         try:
-            return await compare_brightness(hass, source)
+            return await compare_brightness(hass, source, "both" if sys.argv[1] == "brightness" else "brightness")
         finally:
             task.cancel()
             await hass.async_stop(force=True)
@@ -217,7 +242,7 @@ async def main():
     wanted = sys.argv[1:]
     for lamp in [x for x in LAMPS if not wanted or x.name in wanted]:
         flow = await hass.config_entries.flow.async_init(
-            "light_calibration", context={"source": "user"}, data={"source": lamp.entity_id, "brightness_group": "Home"})
+            "light_calibration", context={"source": "user"}, data={"source": lamp.entity_id, "align": "both", "brightness_group": "Home"})
         assert flow["type"] == "create_entry", flow
         await hass.async_block_till_done()
         fixed = next(s.entity_id for s in hass.states.async_all("light")

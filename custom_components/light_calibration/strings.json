@@ -6,10 +6,11 @@
         "description": "Choose the original light. A calibrated copy is created; use the copy in your dashboards, scenes and automations.",
         "data": {
           "source": "Light",
+          "align": "Align",
           "brightness_group": "Brightness group"
         },
         "data_description": {
-          "brightness_group": "Lamps with the same group name are matched in brightness, limited by the dimmest one. Leave empty to use this lamp's full brightness."
+          "brightness_group": "Used when aligning brightness. Lamps with the same group name are matched, limited by the dimmest one. Leave empty to use this lamp's full brightness."
         }
       }
     },
@@ -54,13 +55,23 @@
   "options": {
     "step": {
       "init": {
-        "title": "Brightness matching",
+        "title": "Alignment",
         "data": {
+          "align": "Align",
           "brightness_group": "Brightness group"
         },
         "data_description": {
-          "brightness_group": "Lamps with the same group name are matched in brightness, limited by the dimmest one. Leave empty to use this lamp's full brightness."
+          "brightness_group": "Used when aligning brightness. Lamps with the same group name are matched, limited by the dimmest one. Leave empty to use this lamp's full brightness."
         }
+      }
+    }
+  },
+  "selector": {
+    "align": {
+      "options": {
+        "both": "Color and brightness",
+        "color": "Color only",
+        "brightness": "Brightness only"
       }
     }
   }

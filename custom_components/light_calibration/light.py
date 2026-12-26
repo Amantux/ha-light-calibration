@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import ceil
 from typing import Any
 
 import voluptuous as vol
@@ -45,6 +46,10 @@ from .color_model import (
     xyz_to_xy,
 )
 from .const import (
+    ALIGN_BOTH,
+    ALIGN_BRIGHTNESS,
+    ALIGN_COLOR,
+    CONF_ALIGN,
     CONF_BRIGHTNESS_GROUP,
     CONF_MAX_KELVIN,
     CONF_MIN_KELVIN,
@@ -91,7 +96,10 @@ class CalibratedLight(LightEntity, RestoreEntity):
         self._data = data
         self._source = source
         self._profile_id = entry.entry_id
+        self._align: str = entry.options.get(CONF_ALIGN, ALIGN_BOTH)
         self._group: str = entry.options.get(CONF_BRIGHTNESS_GROUP, "")
+        if self._align == ALIGN_COLOR:
+            self._group = ""
         self._source_modes = {ColorMode(mode) for mode in entry.data[CONF_MODES]}
         self._busy = False
         self._attr_unique_id = entry.entry_id
@@ -119,7 +127,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
 
     async def async_added_to_hass(self) -> None:
         self._load_profile()
-        self.async_on_remove(lambda: self._data.models.pop(self._profile_id, None))
+        self.async_on_remove(lambda: self._data.members.pop(self._profile_id, None))
         if (last := await self.async_get_last_state()) is not None:
             attributes = last.attributes
             self._attr_brightness = attributes.get(ATTR_BRIGHTNESS) or 255
@@ -151,6 +159,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
         return {
             "source": self._source,
             "calibration": method or "not calibrated",
+            "align": self._align,
             "brightness_group": self._group or None,
         }
 
@@ -219,12 +228,22 @@ class CalibratedLight(LightEntity, RestoreEntity):
         model = self._model
         if model is None:
             return self._uncorrected(xy, kelvin, brightness)
+        goal = self._goal_luminance(xy, kelvin, brightness)
+        level = goal / self._full_luminance(xy, kelvin)
+        if self._align == ALIGN_BRIGHTNESS:
+            if isinstance(model, ChannelModel):
+                drives = self._uncorrected_drives(xy, kelvin)
+                scale = model.dimming(drives, goal)
+                if xy is None:
+                    # Home Assistant applies brightness twice when it converts a
+                    # temperature for an RGBWW light, so send the LED values instead.
+                    return self._channel_command([d * scale for d in drives])
+                return self._uncorrected(xy, None, max(1, round(255 * scale)))
+            asked = max(1, round(255 * model.brightness(level)))
+            return self._uncorrected(xy, kelvin, asked)
+
         white = xy is None
         target = kelvin_to_xy(kelvin) if white else tuple(xy)
-        # Aim for a share of what the whole group can reach, not of this lamp's best.
-        level = self._goal_luminance(target, white, brightness) / model.max_luminance(
-            target, white
-        )
         if isinstance(model, ChannelModel):
             return self._channel_command(model.drive(target, level))
         kind, value, _ = model.request(target, white)
@@ -233,25 +252,64 @@ class CalibratedLight(LightEntity, RestoreEntity):
             return self._uncorrected(None, value, asked)
         return self._uncorrected(value, None, asked)
 
+    def _uncorrected_drives(
+        self, xy: tuple[float, float] | None, kelvin: int | None
+    ) -> Vec:
+        """LED drives that Home Assistant itself would use for a color."""
+        low, high = self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin
+        if xy is None and self._channel_mode == "rgbww":
+            values = color_util.color_temperature_to_rgbww(kelvin, 255, low, high)
+        else:
+            if xy is None:
+                xy = color_util.color_hs_to_xy(*color_util.color_temperature_to_hs(kelvin))
+            values = color_util.color_xy_to_RGB(*xy)
+            if self._channel_mode == "rgbww":
+                values = color_util.color_rgb_to_rgbww(*values, low, high)
+            elif self._channel_mode == "rgbw":
+                values = color_util.color_rgb_to_rgbw(*values)
+        return [value / 255 for value in values]
+
+    def _full_luminance(
+        self, xy: tuple[float, float] | None, kelvin: int | None
+    ) -> float | None:
+        """This lamp's luminance for a color at 100%, or None if it can't show colors."""
+        model = self._model
+        if xy is not None and isinstance(model, ColorBoxModel) and not model.colors:
+            return None
+        if self._align != ALIGN_BRIGHTNESS:
+            target = kelvin_to_xy(kelvin) if xy is None else tuple(xy)
+            return model.max_luminance(target, xy is None)
+        if isinstance(model, ChannelModel):
+            return model.luminance(self._uncorrected_drives(xy, kelvin))
+        if xy is None and model.whites:
+            return model.white_luminance(kelvin)
+        if xy is None:
+            xy = color_util.color_hs_to_xy(*color_util.color_temperature_to_hs(kelvin))
+        return model.color_luminance(tuple(xy))
+
     def _goal_luminance(
-        self, target: tuple[float, float], white: bool, brightness: int
+        self, xy: tuple[float, float] | None, kelvin: int | None, brightness: int
     ) -> float:
         """Luminance wanted for a brightness, in sensor units."""
-        full = self._model.max_luminance(target, white)
+        full = self._full_luminance(xy, kelvin)
         if self._group:
-            shared = self._data.shared_luminance(self._group, target, white)
+            shared = self._data.shared_luminance(self._group, xy, kelvin)
             full = min(full, shared) if shared is not None else full
         return full * brightness / 255
 
     def _channel_command(self, drives: Vec) -> dict[str, Any]:
-        """Send the strongest LED as brightness and the rest relative to it."""
+        """Send the strongest LED as brightness and the rest relative to it.
+
+        Brightness is rounded up and the LEDs make up the difference, which gives much
+        finer steps when dim.
+        """
         drives = drives + [0.0] * (CHANNEL_COUNT[self._channel_mode] - len(drives))
-        peak = max(max(drives), 1 / 255)
+        brightness = max(1, ceil(255 * max(drives) - 1e-6))
         return {
-            f"{self._channel_mode}_color": [round(255 * d / peak) for d in drives]
-            if max(drives) > 0
-            else [255] * len(drives),
-            ATTR_BRIGHTNESS: max(1, round(255 * peak)),
+            f"{self._channel_mode}_color": [
+                min(255, round(255 * 255 * d / brightness)) for d in drives
+            ],
+            ATTR_BRIGHTNESS: brightness,
         }
 
     # --- Measurement ---------------------------------------------------------
@@ -262,15 +320,16 @@ class CalibratedLight(LightEntity, RestoreEntity):
             self._model = None
         elif profile["method"] == "channels":
             self._channel_mode = profile["mode"]
-            self._model = ChannelModel(profile["channels"])
+            self._model = ChannelModel(
+                profile["channels"], profile.get("whites_mix", True)
+            )
         else:
             self._model = ColorBoxModel(
                 profile["colors"], profile["whites"], profile["curve"]
             )
-        if self._model is None:
-            self._data.models.pop(self._profile_id, None)
-        else:
-            self._data.models[self._profile_id] = (self._group, self._model)
+        self._data.members.pop(self._profile_id, None)
+        if self._model is not None and self._group:
+            self._data.members[self._profile_id] = (self._group, self._full_luminance)
 
     async def _with_sensor(self, measure) -> Any:
         """Run a measurement with exclusive use of the sensor, then restore the lamp."""
@@ -362,13 +421,19 @@ class CalibratedLight(LightEntity, RestoreEntity):
         )
         expected = [sum(c["xyz"][i] for c in channels) for i in range(3)]
         mix_error = color_error(xyz_to_xy(together), xyz_to_xy(expected))
+        whites_mix = True
         if mix_error > MAX_MIX_ERROR and not force:
             if count == 3:
                 return None
             # Typically the white LEDs switch off when a color LED is on. Mix every
             # color from red, green and blue, which do work together.
-            channels = channels[:3]
-        return {"method": "channels", "mode": mode, "channels": channels}
+            whites_mix = False
+        return {
+            "method": "channels",
+            "mode": mode,
+            "channels": channels,
+            "whites_mix": whites_mix,
+        }
 
     async def _measure_colors(self, dark: Vec) -> dict:
         colors: list[Vec] = []
@@ -426,7 +491,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
                     xyz = await self._measure(build(xy, kelvin, 200), dark)
                     row[key] = round(color_error(xyz_to_xy(xyz), goal), 4)
                 if self._model is not None:
-                    wanted = self._goal_luminance(tuple(goal), xy is None, 200)
+                    wanted = self._goal_luminance(xy, kelvin, 200)
                     row["brightness_error_percent"] = round(100 * (xyz[1] / wanted - 1), 1)
                 rows.append(row)
             return rows

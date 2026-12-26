@@ -15,8 +15,8 @@ and the copy works out what that lamp must be told to really show it.
 2. Copy `custom_components/light_calibration` into `custom_components` in your Home
    Assistant config folder, then restart Home Assistant.
 3. In **Settings > Devices & services > Add integration**, add **Light Calibration** once
-   for each lamp. Give lamps that should match in brightness the same **Brightness group**,
-   for example the room name.
+   for each lamp. Choose what to **Align**, and give lamps that should match in brightness
+   the same **Brightness group**, for example the room name.
 
 ## Calibrate
 
@@ -36,15 +36,29 @@ don't change the sensor's `gain` between them. Color doesn't depend on this, but
 Then use the calibrated lights in dashboards, scenes and automations, not the originals.
 If you calibrate the sensor again, calibrate every lamp again too.
 
+## Choosing what to align
+
+| Align | Color | Brightness |
+|---|---|---|
+| **Color and brightness** (default) | Corrected | Matched to the lamp's group |
+| **Color only** | Corrected | The lamp's own full range |
+| **Brightness only** | Left as the lamp shows it | Matched to the lamp's group |
+
+To change it, open the lamp's entry under **Light Calibration** and choose **Configure**. You
+don't need to calibrate again. Lamps set to *Color only* don't hold back their group.
+
+*Brightness only* is a poor fit for lamps that switch their white LEDs off while showing a
+color: Home Assistant leaves those nearly dark for some colors, and the match can be 50% off.
+
 ## Brightness groups
 
 Lamps in a group give the same amount of light for the same color and brightness setting.
 100% means the most that *every* lamp in the group can reach for that color, so one weak
-lamp holds the others back. Use one group per room, and leave a very weak lamp out.
+lamp holds the others back. Use one group per room, and set a very weak lamp to *Color only*.
+A very strong lamp matched to a very weak one gets coarse steps when dim, because lights
+only have 255 brightness levels.
 
-To change it, open the lamp's entry under **Light Calibration** and choose **Configure**.
-Clear the field to let a lamp use its full brightness. After changing a group or calibrating
-a lamp, set the other lamps' color or brightness again to update them.
+After changing these settings or calibrating a lamp, set the other lamps' color or brightness again to update them.
 
 ## If something goes wrong
 
