@@ -7,10 +7,12 @@
         "data": {
           "source": "Light",
           "align": "Align",
-          "brightness_group": "Brightness group"
+          "brightness_group": "Brightness group",
+          "whites": "Whites"
         },
         "data_description": {
-          "brightness_group": "Used when aligning brightness. Lamps with the same group name are matched, limited by the dimmest one. Leave empty to use this lamp's full brightness."
+          "brightness_group": "Used when aligning brightness. Lamps with the same group name are matched, limited by the dimmest one. Leave empty to use this lamp's full brightness.",
+          "whites": "For lamps that make whites either from white LEDs or from RGB, but not both at once."
         }
       }
     },
@@ -48,24 +50,34 @@
         "method": {
           "name": "Method",
           "description": "Auto drives each LED if the light allows it, otherwise it measures a grid of colors."
+        },
+        "refine": {
+          "name": "Second pass",
+          "description": "Measure some corrected colors and fix what is left. Takes a few minutes longer."
         }
       }
     },
     "verify": {
       "name": "Verify light",
       "description": "Measures several colors with and without the correction and returns the color and brightness errors. A color error of about 0.003 is just visible side by side."
+    },
+    "refine": {
+      "name": "Refine light",
+      "description": "Repeats only the second pass. Use it after changing how whites are made."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Alignment",
+        "title": "Settings",
         "data": {
           "align": "Align",
-          "brightness_group": "Brightness group"
+          "brightness_group": "Brightness group",
+          "whites": "Whites"
         },
         "data_description": {
-          "brightness_group": "Used when aligning brightness. Lamps with the same group name are matched, limited by the dimmest one. Leave empty to use this lamp's full brightness."
+          "brightness_group": "Used when aligning brightness. Lamps with the same group name are matched, limited by the dimmest one. Leave empty to use this lamp's full brightness.",
+          "whites": "For lamps that make whites either from white LEDs or from RGB, but not both at once."
         }
       }
     }
@@ -83,6 +95,32 @@
         "all": "RGB and white",
         "rgb": "RGB only",
         "white": "White (CCW) only"
+      }
+    },
+    "whites": {
+      "options": {
+        "balanced": "Balanced",
+        "brightest": "Brightest (white LEDs)",
+        "accurate": "Most accurate color"
+      }
+    }
+  },
+  "entity": {
+    "number": {
+      "white_warm": {
+        "name": "White cool to warm"
+      },
+      "white_pink": {
+        "name": "White green to pink"
+      },
+      "color_warm": {
+        "name": "Color cool to warm"
+      },
+      "color_pink": {
+        "name": "Color green to pink"
+      },
+      "brightness": {
+        "name": "Brightness trim"
       }
     }
   }

@@ -54,24 +54,25 @@ def planck(nm: float, kelvin: float) -> float:
     return power(nm) / power(560)
 
 
+_OBSERVER = list(zip(*(cie_1931(nm) for nm in _WAVELENGTHS), strict=True))
+_FILTER_RESPONSE = [
+    [exp(-0.5 * ((nm - centre) / (fwhm / 2.3548)) ** 2) for nm in _WAVELENGTHS]
+    for centre, fwhm in _FILTERS
+]
+
+
+def _weigh(spectrum, curves) -> Vec:
+    powers = [spectrum(nm) for nm in _WAVELENGTHS]
+    return [sum(p * w for p, w in zip(powers, curve, strict=True)) for curve in curves]
+
+
 def spectrum_to_xyz(spectrum) -> Vec:
-    total = [0.0, 0.0, 0.0]
-    for nm in _WAVELENGTHS:
-        power = spectrum(nm)
-        for i, weight in enumerate(cie_1931(nm)):
-            total[i] += power * weight
-    return total
+    return _weigh(spectrum, _OBSERVER)
 
 
 def spectrum_to_bands(spectrum) -> Vec:
     """What an ideal AS7341 would report for a spectrum."""
-    return [
-        sum(
-            spectrum(nm) * exp(-0.5 * ((nm - centre) / (fwhm / 2.3548)) ** 2)
-            for nm in _WAVELENGTHS
-        )
-        for centre, fwhm in _FILTERS
-    ]
+    return _weigh(spectrum, _FILTER_RESPONSE)
 
 
 def xyz_to_xy(xyz: Vec) -> tuple[float, float]:
@@ -92,15 +93,57 @@ def kelvin_to_xy(kelvin: int) -> tuple[float, float]:
     return xyz_to_xy(spectrum_to_xyz(lambda nm: planck(nm, kelvin)))
 
 
+def xy_to_uv(xy: tuple[float, float]) -> tuple[float, float]:
+    """CIE 1976 u'v', where equal distances look about equally different."""
+    d = -2 * xy[0] + 12 * xy[1] + 3
+    return 4 * xy[0] / d, 9 * xy[1] / d
+
+
+def uv_to_xy(uv: tuple[float, float]) -> tuple[float, float]:
+    d = 6 * uv[0] - 16 * uv[1] + 12
+    return 9 * uv[0] / d, 4 * uv[1] / d
+
+
 def color_error(a: tuple[float, float], b: tuple[float, float]) -> float:
     """Distance in CIE 1976 u'v'. About 0.003 is just visible side by side."""
-
-    def uv(xy):
-        d = -2 * xy[0] + 12 * xy[1] + 3
-        return 4 * xy[0] / d, 9 * xy[1] / d
-
-    (u1, v1), (u2, v2) = uv(a), uv(b)
+    (u1, v1), (u2, v2) = xy_to_uv(a), xy_to_uv(b)
     return hypot(u1 - u2, v1 - v2)
+
+
+TRIM_RANGE = 0.02  # u'v' distance at the end of a slider
+
+
+def trim_color(xy: tuple[float, float], warm: float, pink: float) -> tuple[float, float]:
+    """Shift a color by eye. warm and pink run from -100 to 100."""
+    if not warm and not pink:
+        return xy
+    (u1, v1), (u2, v2) = (xy_to_uv(kelvin_to_xy(k)) for k in (4500, 3500))
+    length = hypot(u2 - u1, v2 - v1)
+    wu, wv = (u2 - u1) / length, (v2 - v1) / length
+    # Pink is at right angles to warm, away from green.
+    pu, pv = (wv, -wu) if wv > 0 else (-wv, wu)
+    u, v = xy_to_uv(xy)
+    scale = TRIM_RANGE / 100
+    return uv_to_xy(
+        (u + scale * (warm * wu + pink * pu), v + scale * (warm * wv + pink * pv))
+    )
+
+
+def refine_color(xy: tuple[float, float], points: list[Vec]) -> tuple[float, float]:
+    """Shift a target by the leftover errors measured near it.
+
+    points: [[u', v', shift in u', shift in v'], ...]
+    """
+    if not points:
+        return xy
+    u, v = xy_to_uv(xy)
+    weights = du = dv = 0.0
+    for pu, pv, shift_u, shift_v in points:
+        weight = 1 / ((u - pu) ** 2 + (v - pv) ** 2 + 1e-6) ** 2
+        weights += weight
+        du += weight * shift_u
+        dv += weight * shift_v
+    return uv_to_xy((u + du / weights, v + dv / weights))
 
 
 def _solve(matrix: list[Vec], rhs: Vec) -> Vec | None:
@@ -181,6 +224,21 @@ MIN_WHITE_BRIGHTNESS = 0.5
 SAME_COLOR = 0.001
 
 
+def _use_white_leds(
+    mode: str, white: tuple[float, float], color: tuple[float, float]
+) -> bool:
+    """Choose between white and color LEDs from the (error, luminance) of each."""
+    if mode == "brightest":
+        return True
+    if mode == "accurate":
+        return white[0] <= color[0] + SAME_COLOR
+    return (
+        white[0] <= MAX_WHITE_ERROR
+        or color[0] > white[0] / 2
+        or color[1] < MIN_WHITE_BRIGHTNESS * white[1]
+    )
+
+
 def _clean_curve(curve) -> list[tuple[float, float]]:
     """A dimming curve that starts at zero and never goes down."""
     points = [(0.0, 0.0)]
@@ -214,8 +272,11 @@ class ChannelModel:
     whites_mix: False if the white LEDs switch off whenever a color LED is on.
     """
 
-    def __init__(self, rgb: list[dict], white: list[dict], whites_mix: bool = True) -> None:
+    def __init__(
+        self, rgb: list[dict], white: list[dict], whites_mix: bool, mode: str
+    ) -> None:
         self.rgb, self.white = rgb, white
+        self._mode = mode
         self._whites_mix = whites_mix
         # One slot per LED in the order lamps expect, with gaps for unmeasured ones.
         self._leds: list[dict | None] = [*(rgb or [None] * 3), *white]
@@ -290,10 +351,10 @@ class ChannelModel:
         if white and separate and len(self.white) == 2:
             # The white LEDs work alone here, so weigh them against the color LEDs.
             error, mix, luminance = self._mix_whites(xy)
-            if not self.rgb or error <= MAX_WHITE_ERROR:
+            if not self.rgb:
                 return mix, luminance
             color = self._mix_nearest(xy)
-            if color[1] < MIN_WHITE_BRIGHTNESS * luminance:
+            if _use_white_leds(self._mode, (error, luminance), (0.0, color[1])):
                 return mix, luminance
             return color
         return self._mix_nearest(xy)
@@ -349,7 +410,9 @@ class ColorBoxModel:
         whites: list[Vec],
         color_curve: list[Vec],
         white_curve: list[Vec],
+        mode: str,
     ) -> None:
+        self._mode = mode
         self.colors = colors
         self.whites = sorted(whites)
         self._curves = {"xy": _clean_curve(color_curve), "kelvin": _clean_curve(white_curve)}
@@ -426,14 +489,11 @@ class ColorBoxModel:
 
     def _choose(self, xy: tuple[float, float], white: bool) -> tuple[str, Any, float]:
         if self.whites and (white or not self.colors):
-            # White LEDs give the best light, so use them unless they are tinted
-            # and the color LEDs are clearly closer to the target.
             error, kelvin, luminance = self._find_white(xy)
-            if not self.colors or error <= MAX_WHITE_ERROR:
+            if not self.colors:
                 return "kelvin", kelvin, luminance
-            color_miss, color, color_luminance = self._find_color(xy)
-            too_dim = color_luminance < MIN_WHITE_BRIGHTNESS * luminance
-            if color_miss > error / 2 or too_dim:
+            miss, color, color_luminance = self._find_color(xy)
+            if _use_white_leds(self._mode, (error, luminance), (miss, color_luminance)):
                 return "kelvin", kelvin, luminance
             return "xy", color, color_luminance
         _, color, luminance = self._find_color(xy)

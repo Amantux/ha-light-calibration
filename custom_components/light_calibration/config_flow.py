@@ -34,14 +34,18 @@ from .const import (
     CONF_MIN_KELVIN,
     CONF_MODES,
     CONF_SOURCE,
+    CONF_WHITES,
     DEFAULT_BRIGHTNESS_GROUP,
     DEFAULT_MAX_KELVIN,
     DEFAULT_MIN_KELVIN,
     DOMAIN,
+    WHITES_ACCURATE,
+    WHITES_BALANCED,
+    WHITES_BRIGHTEST,
 )
 
 
-def _option_fields(align: str, group: str) -> dict:
+def _option_fields(align: str, group: str, whites: str) -> dict:
     """What to align. The group may be cleared to turn brightness matching off."""
     return {
         vol.Required(CONF_ALIGN, default=align): selector.SelectSelector(
@@ -53,6 +57,12 @@ def _option_fields(align: str, group: str) -> dict:
         vol.Optional(
             CONF_BRIGHTNESS_GROUP, description={"suggested_value": group}
         ): selector.TextSelector(),
+        vol.Required(CONF_WHITES, default=whites): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[WHITES_BALANCED, WHITES_BRIGHTEST, WHITES_ACCURATE],
+                translation_key=CONF_WHITES,
+            )
+        ),
     }
 
 
@@ -60,6 +70,7 @@ def _options(user_input: dict[str, Any]) -> dict[str, str]:
     return {
         CONF_ALIGN: user_input[CONF_ALIGN],
         CONF_BRIGHTNESS_GROUP: user_input.get(CONF_BRIGHTNESS_GROUP, "").strip(),
+        CONF_WHITES: user_input.get(CONF_WHITES, WHITES_BALANCED),
     }
 
 
@@ -110,7 +121,9 @@ class LightCalibrationConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Required(CONF_SOURCE): selector.EntitySelector(
                         selector.EntitySelectorConfig(domain="light")
                     ),
-                    **_option_fields(ALIGN_BOTH, DEFAULT_BRIGHTNESS_GROUP),
+                    **_option_fields(
+                        ALIGN_BOTH, DEFAULT_BRIGHTNESS_GROUP, WHITES_BALANCED
+                    ),
                 }
             ),
             errors=errors,
@@ -127,6 +140,8 @@ class LightCalibrationOptionsFlow(OptionsFlowWithReload):
             return self.async_create_entry(data=_options(user_input))
         options = self.config_entry.options
         fields = _option_fields(
-            options.get(CONF_ALIGN, ALIGN_BOTH), options.get(CONF_BRIGHTNESS_GROUP, "")
+            options.get(CONF_ALIGN, ALIGN_BOTH),
+            options.get(CONF_BRIGHTNESS_GROUP, ""),
+            options.get(CONF_WHITES, WHITES_BALANCED),
         )
         return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))

@@ -31,7 +31,12 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_platform, entity_registry as er
+from homeassistant.helpers import (
+    config_validation as cv,
+    entity_platform,
+    entity_registry as er,
+)
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import color as color_util
@@ -43,6 +48,10 @@ from .color_model import (
     Vec,
     color_error,
     kelvin_to_xy,
+    refine_color,
+    trim_color,
+    uv_to_xy,
+    xy_to_uv,
     xyz_to_xy,
 )
 from .const import (
@@ -55,9 +64,16 @@ from .const import (
     CONF_MIN_KELVIN,
     CONF_MODES,
     CONF_SOURCE,
+    CONF_WHITES,
     DEFAULT_MAX_KELVIN,
     DEFAULT_MIN_KELVIN,
     DOMAIN,
+    TRIM_BRIGHTNESS,
+    TRIM_COLOR_PINK,
+    TRIM_COLOR_WARM,
+    TRIM_WHITE_PINK,
+    TRIM_WHITE_WARM,
+    WHITES_BALANCED,
 )
 
 LEDS_ALL, LEDS_RGB, LEDS_WHITE = "all", "rgb", "white"
@@ -66,6 +82,9 @@ CURVE_STEPS = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0)
 # If all LEDs together miss the prediction by more than this, the lamp does not
 # really drive its LEDs independently.
 MAX_MIX_ERROR = 0.03
+# The second pass corrects what the first one missed, and stops at this error.
+REFINE_PASSES = 3
+REFINE_GOAL = 0.0015
 
 
 async def async_setup_entry(
@@ -82,9 +101,11 @@ async def async_setup_entry(
         {
             vol.Optional("leds", default=LEDS_ALL): vol.In([LEDS_ALL, LEDS_RGB, LEDS_WHITE]),
             vol.Optional("method", default="auto"): vol.In(["auto", "channels", "colors"]),
+            vol.Optional("refine", default=True): cv.boolean,
         },
         "async_calibrate",
     )
+    platform.async_register_entity_service("refine", None, "async_refine")
     platform.async_register_entity_service(
         "verify", None, "async_verify", supports_response=SupportsResponse.OPTIONAL
     )
@@ -94,6 +115,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
     """A light that shows the requested color instead of the lamp's idea of it."""
 
     _attr_should_poll = False
+    _attr_has_entity_name = True
     _attr_supported_features = LightEntityFeature.TRANSITION
 
     def __init__(self, data: CalibrationData, entry: ConfigEntry, source: str) -> None:
@@ -110,7 +132,15 @@ class CalibratedLight(LightEntity, RestoreEntity):
         )
         self._busy = False
         self._attr_unique_id = entry.entry_id
-        self._attr_name = entry.title
+        self._attr_name = None  # the device's name
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+            entry_type=DeviceEntryType.SERVICE,
+        )
+        self._label = entry.title
+        self._whites: str = entry.options.get(CONF_WHITES, WHITES_BALANCED)
+        self._last_command: dict[str, Any] | None = None
         self._attr_brightness = 255
 
         has_color = color_supported(self._source_modes)
@@ -135,6 +165,8 @@ class CalibratedLight(LightEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         self._load_profile()
         self.async_on_remove(lambda: self._data.members.pop(self._profile_id, None))
+        self._data.lights[self._profile_id] = self
+        self.async_on_remove(lambda: self._data.lights.pop(self._profile_id, None))
         if (last := await self.async_get_last_state()) is not None:
             attributes = last.attributes
             self._attr_brightness = attributes.get(ATTR_BRIGHTNESS) or 255
@@ -153,12 +185,16 @@ class CalibratedLight(LightEntity, RestoreEntity):
             async_track_state_change_event(self.hass, self._source, source_changed)
         )
         self._sync_source()
+        # Settings may just have changed, so bring lights that are on up to date.
+        self.hass.async_create_task(self._data.async_refresh(self._profile_id))
 
     @callback
     def _sync_source(self) -> None:
         state = self.hass.states.get(self._source)
         self._attr_available = state is not None and state.state != STATE_UNAVAILABLE
         self._attr_is_on = state is not None and state.state == STATE_ON
+        if not self._attr_is_on:
+            self._data.driven.discard(self._profile_id)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -170,6 +206,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 name for name in (LEDS_RGB, LEDS_WHITE) if self._has_part(name)
             ],
             "align": self._align,
+            "whites": self._whites,
             "brightness_group": self._group or None,
         }
 
@@ -189,24 +226,42 @@ class CalibratedLight(LightEntity, RestoreEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         if self._busy:
-            raise HomeAssistantError(f"{self.name} is being measured")
+            raise HomeAssistantError(f"{self._label} is being measured")
         self._attr_brightness = kwargs.get(ATTR_BRIGHTNESS, self._attr_brightness) or 255
         self._set_target(kwargs.get(ATTR_XY_COLOR), kwargs.get(ATTR_COLOR_TEMP_KELVIN))
         extra = {k: kwargs[k] for k in (ATTR_TRANSITION,) if k in kwargs}
+        command = await self._current_command()
+        await self._send(command | extra)
+        self._last_command = command
+        self._data.driven.add(self._profile_id)
+        self._attr_is_on = True
+        self.async_write_ha_state()
+
+    async def _current_command(self) -> dict[str, Any]:
         # Solving a new color takes a moment per lamp, so keep it off the event loop.
-        command = await self.hass.async_add_executor_job(
+        return await self.hass.async_add_executor_job(
             self._command,
             self._attr_xy_color,
             self._attr_color_temp_kelvin,
             self._attr_brightness,
         )
-        await self._send(command | extra)
-        self._attr_is_on = True
-        self.async_write_ha_state()
+
+    async def async_refresh(self) -> None:
+        """Send the current color again if a setting changed what it takes to show it.
+
+        Only for a lamp that was switched on through this light. Otherwise it may be
+        showing something else on purpose.
+        """
+        if self._busy or self._profile_id not in self._data.driven:
+            return
+        command = await self._current_command()
+        if command != self._last_command and self._profile_id in self._data.driven:
+            self._last_command = command
+            await self._send(command)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         if self._busy:
-            raise HomeAssistantError(f"{self.name} is being measured")
+            raise HomeAssistantError(f"{self._label} is being measured")
         extra = {k: kwargs[k] for k in (ATTR_TRANSITION,) if k in kwargs}
         await self._call(SERVICE_TURN_OFF, extra)
         self._attr_is_on = False
@@ -238,7 +293,8 @@ class CalibratedLight(LightEntity, RestoreEntity):
         model = self._model
         full = self._full_luminance(xy, kelvin)
         if full is None:  # these LEDs are not calibrated
-            return self._uncorrected(xy, kelvin, brightness)
+            asked = round(brightness * self._trim_gain())
+            return self._uncorrected(xy, kelvin, min(255, max(1, asked)))
         goal = self._goal_luminance(xy, kelvin, brightness)
         level = goal / full
         if self._align == ALIGN_BRIGHTNESS:
@@ -254,8 +310,13 @@ class CalibratedLight(LightEntity, RestoreEntity):
             asked = max(1, round(255 * model.brightness(level, kind)))
             return self._uncorrected(xy, kelvin, asked)
 
-        white = xy is None
-        target = kelvin_to_xy(kelvin) if white else tuple(xy)
+        return self._corrected(self._aim(xy, kelvin), xy is None, level)
+
+    def _corrected(
+        self, target: tuple[float, float], white: bool, level: float
+    ) -> dict[str, Any]:
+        """Command that shows a target at a share (0..1) of its full luminance."""
+        model = self._model
         if isinstance(model, ChannelModel):
             return self._channel_command(model.drive(target, white, level))
         kind, value, _ = model.request(target, white)
@@ -263,6 +324,35 @@ class CalibratedLight(LightEntity, RestoreEntity):
         if kind == "kelvin":
             return self._uncorrected(None, value, asked)
         return self._uncorrected(value, None, asked)
+
+    def _trim(self, key: str) -> float:
+        return self._data.trims.get(self._profile_id, {}).get(key, 0)
+
+    def _trim_gain(self) -> float:
+        return 1 + self._trim(TRIM_BRIGHTNESS) / 100
+
+    def _aim(
+        self, xy: tuple[float, float] | None, kelvin: int | None
+    ) -> tuple[float, float]:
+        """The color to solve for, after the sliders and the second pass."""
+        if xy is None:
+            target = trim_color(
+                kelvin_to_xy(kelvin),
+                self._trim(TRIM_WHITE_WARM),
+                self._trim(TRIM_WHITE_PINK),
+            )
+        else:
+            target = trim_color(
+                tuple(xy), self._trim(TRIM_COLOR_WARM), self._trim(TRIM_COLOR_PINK)
+            )
+        return refine_color(target, self._refinement(xy is None))
+
+    def _refinement(self, white: bool) -> list[Vec]:
+        """Second-pass shifts, unless whites were made another way at that time."""
+        refined = (self._data.profiles.get(self._profile_id) or {}).get("refined")
+        if refined is None or (white and refined["mode"] != self._whites):
+            return []
+        return refined["white" if white else "color"]
 
     def _uncorrected_drives(
         self, xy: tuple[float, float] | None, kelvin: int | None
@@ -306,8 +396,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
         if not self._is_calibrated(xy):
             return None
         if self._align != ALIGN_BRIGHTNESS:
-            target = kelvin_to_xy(kelvin) if xy is None else tuple(xy)
-            return model.max_luminance(target, xy is None)
+            return model.max_luminance(self._aim(xy, kelvin), xy is None)
         if isinstance(model, ChannelModel):
             return model.luminance(self._uncorrected_drives(xy, kelvin))
         if xy is None and model.whites:
@@ -323,10 +412,18 @@ class CalibratedLight(LightEntity, RestoreEntity):
         full = self._full_luminance(xy, kelvin)
         if full is None:
             return None
+        limit = full
         if self._group:
             shared = self._data.shared_luminance(self._group, xy, kelvin)
-            full = min(full, shared) if shared is not None else full
-        return full * brightness / 255
+            limit = full if shared is None else shared
+        return min(full, limit * self._trim_gain() * brightness / 255)
+
+    def _offered_luminance(
+        self, xy: tuple[float, float] | None, kelvin: int | None
+    ) -> float | None:
+        """What this lamp can offer its group, keeping room to be trimmed brighter."""
+        full = self._full_luminance(xy, kelvin)
+        return None if full is None else full / max(1.0, self._trim_gain())
 
     def _channel_command(self, drives: Vec) -> dict[str, Any]:
         """Send the strongest LED as brightness and the rest relative to it.
@@ -369,7 +466,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
         elif profile["method"] == "channels":
             self._channel_mode = profile["mode"]
             self._model = ChannelModel(
-                profile["rgb"], profile["white"], profile["whites_mix"]
+                profile["rgb"], profile["white"], profile["whites_mix"], self._whites
             )
         else:
             self._model = ColorBoxModel(
@@ -377,10 +474,11 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 profile["whites"],
                 profile["color_curve"],
                 profile["white_curve"],
+                self._whites,
             )
         self._data.members.pop(self._profile_id, None)
         if self._model is not None and self._group:
-            self._data.members[self._profile_id] = (self._group, self._full_luminance)
+            self._data.members[self._profile_id] = (self._group, self._offered_luminance)
 
     async def _with_sensor(self, measure) -> Any:
         """Run a measurement with exclusive use of the sensor, then restore the lamp."""
@@ -423,7 +521,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
             return ColorMode.RGB.value
         return None
 
-    async def async_calibrate(self, method: str, leds: str) -> None:
+    async def async_calibrate(self, method: str, leds: str, refine: bool) -> None:
         """Measure this lamp, or only its color or white LEDs, and store the result."""
         mode = self._pick_channel_mode()
         if method == "channels" and mode is None:
@@ -435,6 +533,9 @@ class CalibratedLight(LightEntity, RestoreEntity):
 
         # When only one part is measured, keep the other part.
         old = self._profile() if leds != LEDS_ALL else None
+        if old is not None:
+            # Leftover errors change with the new part, so they are measured again.
+            old = {key: value for key, value in old.items() if key != "refined"}
         use_channels = mode is not None and method != "colors"
         if old is not None and method == "auto":
             use_channels = old["method"] == "channels"
@@ -449,16 +550,19 @@ class CalibratedLight(LightEntity, RestoreEntity):
                     return profile
             return await self._measure_colors(dark, leds, old)
 
-        self._data.profiles[self._profile_id] = await self._with_sensor(measure)
-        await self._data.async_save()
-        self._load_profile()
-        if self._attr_is_on:
-            await self.async_turn_on()
-        self.async_write_ha_state()
+        async def measure_and_refine(dark: Vec) -> None:
+            self._data.profiles[self._profile_id] = await measure(dark)
+            await self._data.async_save()
+            self._load_profile()
+            if refine:
+                await self._refine(dark)
+
+        await self._with_sensor(measure_and_refine)
+        await self._data.async_refresh(self._profile_id)
         done = {
-            LEDS_ALL: self.name,
-            LEDS_RGB: f"RGB on {self.name}",
-            LEDS_WHITE: f"White on {self.name}",
+            LEDS_ALL: self._label,
+            LEDS_RGB: f"RGB on {self._label}",
+            LEDS_WHITE: f"White on {self._label}",
         }[leds]
         persistent_notification.async_create(
             self.hass,
@@ -466,6 +570,52 @@ class CalibratedLight(LightEntity, RestoreEntity):
             "Light Calibration",
             f"{DOMAIN}_{self._profile_id}",
         )
+
+    async def async_refine(self) -> None:
+        """Repeat the second pass without measuring the LEDs again."""
+        if self._model is None:
+            raise HomeAssistantError("Calibrate this light first")
+        await self._with_sensor(self._refine)
+        await self._data.async_refresh(self._profile_id)
+
+    async def _refine(self, dark: Vec) -> None:
+        """Measure corrected colors, and aim off by whatever error is left."""
+        refined: dict[str, Any] = {"mode": self._whites, "white": [], "color": []}
+        low, high = self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin
+        targets = []
+        if self._is_calibrated(None):
+            targets += [
+                (True, kelvin_to_xy(round(low + (high - low) * step / 5))) for step in range(6)
+            ]
+        if self._is_calibrated((0.3, 0.3)) and ColorMode.XY in self.supported_color_modes:
+            targets += [
+                (False, color_util.color_hs_to_xy(hue, saturation))
+                for saturation in (45, 85)
+                for hue in range(0, 360, 45)
+            ]
+        for white, target in targets:
+            goal = xy_to_uv(target)
+            shift = best = (0.0, 0.0)
+            best_error = float("inf")
+            for _ in range(REFINE_PASSES):
+                aim = uv_to_xy((goal[0] + shift[0], goal[1] + shift[1]))
+                xyz = await self._measure(self._corrected(aim, white, 0.8), dark)
+                got = xyz_to_xy(xyz)
+                error = color_error(got, target)
+                if error >= best_error:
+                    break  # as close as this lamp gets
+                best, best_error = shift, error
+                if error < REFINE_GOAL:
+                    break
+                measured = xy_to_uv(got)
+                shift = (
+                    shift[0] + goal[0] - measured[0],
+                    shift[1] + goal[1] - measured[1],
+                )
+            refined["white" if white else "color"].append([*goal, *best])
+        profile = {**self._data.profiles[self._profile_id], "refined": refined}
+        self._data.profiles[self._profile_id] = profile
+        await self._data.async_save()
 
     async def _setup_change(self, command: dict, before: float, dark: Vec) -> float:
         """Factor that converts new readings to the units of an earlier calibration.

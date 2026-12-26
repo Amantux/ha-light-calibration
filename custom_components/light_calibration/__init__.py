@@ -13,6 +13,8 @@ from homeassistant.helpers.typing import ConfigType
 from .calibration import CalibrationData
 from .const import DOMAIN
 
+PLATFORMS = [Platform.LIGHT, Platform.NUMBER]
+
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 CALIBRATE_SENSOR_SCHEMA = vol.Schema(
@@ -38,15 +40,16 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    await hass.config_entries.async_forward_entry_setups(entry, [Platform.LIGHT])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, [Platform.LIGHT])
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     data: CalibrationData = hass.data[DOMAIN]
     data.profiles.pop(entry.entry_id, None)
+    data.trims.pop(entry.entry_id, None)
     await data.async_save()

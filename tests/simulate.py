@@ -36,6 +36,7 @@ random.seed(4)
 
 calibration.SETTLE_SECONDS = 0.02
 calibration.READ_TIMEOUT = 3
+calibration.POLL_SECONDS = 0.01
 
 
 def led(nm, power, sigma=9):
@@ -215,7 +216,7 @@ async def calibrate_parts(hass, source, name):
 
         async def calibrate(leds, distance):
             source["light"] = lambda w: lamp.spectrum(w) * distance
-            await call("light_calibration", "calibrate", {"entity_id": fixed, "leds": leds},
+            await call("light_calibration", "calibrate", {"entity_id": fixed, "leds": leds, "refine": False},
                        blocking=True)
 
         async def restart(profile):
@@ -259,6 +260,117 @@ async def calibrate_parts(hass, source, name):
         print(f"parts: {lamp.name} calibration from version 0.3 still works: {ok}")
         failed |= not ok
         await call("light", "turn_off", {"entity_id": fixed}, blocking=True)
+    return failed
+
+
+async def tuning(hass, source, name):
+    """Second pass, white choice, sliders and automatic updates."""
+    call, failed = hass.services.async_call, False
+    lamps = [next(x for x in LAMPS if x.name == n) for n in (name, "a_rgbww")]
+    entries, copies = [], []
+    for lamp in lamps:
+        flow = await hass.config_entries.flow.async_init(
+            "light_calibration", context={"source": "user"},
+            data={"source": lamp.entity_id, "align": "both", "brightness_group": "Home"})
+        await hass.async_block_till_done()
+        entries.append(flow["result"].entry_id)
+        copies.append(next(s.entity_id for s in hass.states.async_all("light")
+                           if s.attributes.get("source") == lamp.entity_id))
+
+    def seen(i):
+        xyz = cm.spectrum_to_xyz(lamps[i].spectrum)
+        return cm.xyz_to_xy(xyz), xyz[1]
+
+    async def show(i, request, brightness=200):
+        await call("light", "turn_on",
+                   {"entity_id": copies[i], **request, "brightness": brightness}, blocking=True)
+        return seen(i)
+
+    async def errors():
+        rows = [cm.color_error((await show(0, r))[0], goal) for _, r, goal in GOALS]
+        return sum(rows[:3]) / 3, sum(rows[3:]) / 5
+
+    async def options(**changes):
+        form = await hass.config_entries.options.async_init(entries[0])
+        await hass.config_entries.options.async_configure(
+            form["flow_id"], {"align": "both", "brightness_group": "Home", **changes})
+        await hass.async_block_till_done()
+
+    async def trim(i, key, value):
+        entity_id = entity_registry.async_get(hass).async_get_entity_id(
+            "number", "light_calibration", f"{entries[i]}_{key}")
+        await call("number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True)
+        return seen(0), seen(1)
+
+    def check(label, ok, detail=""):
+        nonlocal failed
+        failed |= not ok
+        print(f"tuning: {name} {'ok  ' if ok else 'FAIL'} {label} {detail}")
+
+    for i, lamp in enumerate(lamps):
+        source["light"] = lamp.spectrum
+        await call("light_calibration", "calibrate",
+                   {"entity_id": copies[i], "refine": False}, blocking=True)
+    source["light"] = lamps[0].spectrum
+    once = await errors()
+    await call("light", "turn_off", {"entity_id": copies[1]}, blocking=True)
+    await call("light_calibration", "refine", {"entity_id": copies[0]}, blocking=True)
+    twice = await errors()
+    check("second pass (true error, whites and colors)",
+          twice[0] <= once[0] + .001 and twice[1] <= once[1] + .001,
+          f"{once[0]:.4f} {once[1]:.4f} -> {twice[0]:.4f} {twice[1]:.4f}")
+
+    result = {}
+    white = {"color_temp_kelvin": 5500}
+    for mode in ("brightest", "balanced", "accurate"):
+        await options(whites=mode, brightness_group="")
+        await call("light_calibration", "refine", {"entity_id": copies[0]}, blocking=True)
+        xy, light = await show(0, white, 255)
+        result[mode] = (cm.color_error(xy, cm.kelvin_to_xy(5500)), light)
+    check("whites (error, light)",
+          result["accurate"][0] <= result["brightest"][0] + .001
+          and result["brightest"][1] >= result["accurate"][1] * .97,
+          ", ".join(f"{k} {v[0]:.4f} {v[1]:.1f}" for k, v in result.items()))
+
+    # Sliders act at once on a lamp that is on, and on others in its group.
+    await options(whites="accurate")
+    neutral = {"color_temp_kelvin": 4000}
+    color = {"hs_color": [210, 50]}
+    await show(1, neutral)
+    (u, v), y = cm.xy_to_uv((await show(0, neutral))[0]), seen(0)[1]
+    if lamps[0]._attr_supported_color_modes != {CT}:
+        moved = cm.xy_to_uv((await trim(0, "white_warm", 50))[0][0])
+        check("warmer slider", .006 < moved[0] - u + moved[1] - v < .02,
+              f"u'v' moved {moved[0]-u:+.4f} {moved[1]-v:+.4f}")
+        await trim(0, "white_warm", 0)
+        moved = cm.xy_to_uv((await trim(0, "white_pink", 50))[0][0])
+        check("pinker slider", moved[0] > u + .003 and moved[1] < v - .002,
+              f"u'v' moved {moved[0]-u:+.4f} {moved[1]-v:+.4f}")
+        before_color = (await show(0, color))[0]
+        await trim(0, "white_pink", 0)
+        check("white slider leaves colors alone", seen(0)[0] == before_color)
+        await show(0, neutral)
+    back = seen(0)
+    check("zero restores", cm.color_error(back[0], cm.uv_to_xy((u, v))) < .0005)
+    mine, other = await trim(0, "brightness", -20)
+    check("20% dimmer", abs(mine[1] / y - .8) < .05, f"{mine[1] / y:.2f}")
+    await trim(0, "brightness", 0)
+    ratio = seen(0)[1] / seen(1)[1]
+    for i in (0, 1):
+        mine, other = await trim(i, "brightness", 25)
+        now = mine[1] / other[1] / ratio
+        want = 1.25 if i == 0 else .8
+        check(f"25% brighter, lamp {i + 1} of 2", abs(now / want - 1) < .06,
+              f"ratio {now:.2f}, wanted {want}")
+        await trim(i, "brightness", 0)
+
+    # A lamp switched on without its calibrated copy must be left alone.
+    await call("light", "turn_off", {"entity_id": copies[0]}, blocking=True)
+    await call("light", "turn_on", {"entity_id": lamps[0].entity_id, "brightness": 77,
+                                    **neutral}, blocking=True)
+    start = seen(0)
+    await trim(0, "brightness", -30)
+    check("leaves a lamp it did not switch on", seen(0) == start)
     return failed
 
 
@@ -314,6 +426,13 @@ async def main():
     if sys.argv[1:2] == ["parts"]:
         try:
             return await calibrate_parts(hass, source, sys.argv[2])
+        finally:
+            task.cancel()
+            await hass.async_stop(force=True)
+
+    if sys.argv[1:2] == ["tuning"]:
+        try:
+            return await tuning(hass, source, sys.argv[2])
         finally:
             task.cancel()
             await hass.async_stop(force=True)

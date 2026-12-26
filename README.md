@@ -26,7 +26,8 @@ Aim the sensor at the white card, shielded from the ESP32's own LEDs. Run these 
 1. **Sensor, once.** Light the card with only the halogen bulb, undimmed. Run
    `light_calibration.calibrate_sensor` with the 415nm sensor and the bulb's temperature.
 2. **Each lamp.** Let it warm up for 10 minutes or more, then light the card with only that
-   lamp. Run `light_calibration.calibrate` on the *calibrated* light. Allow 2 to 5 minutes.
+   lamp. Run `light_calibration.calibrate` on the *calibrated* light. Allow 5 to 10 minutes, or about half
+   that with **Second pass** switched off.
    To measure only some of the LEDs, set **LEDs** to *RGB only* or *White (CCW) only*. See below.
 3. **Check.** Run `light_calibration.verify` to see the color error before and after.
    About 0.003 is just visible side by side.
@@ -49,8 +50,42 @@ You can measure the RGB and white (CCW) LEDs in separate runs, or redo just one 
   because that LED needs the RGB LEDs to change its color.
 - *Brightness only* needs both parts on RGBW and RGBWW lamps.
 
-If a lamp can't mix RGB and white, its white LEDs make the whites, unless they are visibly
-tinted and the RGB LEDs can fix that while keeping at least half the brightness.
+## Fine-tuning by eye
+
+The sensor isn't perfect, so two lamps can measure the same and still look slightly
+different. Each calibrated light has sliders for that on its device page:
+
+| Slider | Changes |
+|---|---|
+| **White cool to warm**, **White green to pink** | Color temperatures only |
+| **Color cool to warm**, **Color green to pink** | Colors only |
+| **Brightness trim** | This lamp's brightness compared with the others |
+
+Put two lamps side by side at the same setting, leave the best one alone, and adjust the
+other. Changes show at once if the lamp was switched on through its calibrated light. Zero is
+the measured calibration. The color sliders only work on calibrated LEDs, and do nothing when
+aligning *Brightness only*. `verify` counts your adjustments as errors, because it only
+knows what the sensor sees.
+
+## How whites are made
+
+Some lamps make white from their white LEDs or from RGB, but not from both at once. Choose
+which under **Configure**:
+
+| Whites | Result |
+|---|---|
+| **Balanced** (default) | White LEDs, unless they are visibly tinted and RGB can fix that while keeping at least half the brightness |
+| **Brightest** | Always the white LEDs |
+| **Most accurate color** | Whichever is closest, which can be much dimmer and dims the lamp's whole brightness group |
+
+It makes no difference on lamps that mix all their LEDs. After changing it, run
+`light_calibration.refine` to repeat the second pass.
+
+## Second pass
+
+After calibrating, a set of corrected colors is measured and whatever error is left is
+corrected too. It helps lamps that only accept a color most. `light_calibration.refine`
+repeats it on its own.
 
 ## Choosing what to align
 
@@ -73,8 +108,6 @@ Lamps in a group give the same amount of light for the same color and brightness
 lamp holds the others back. Use one group per room, and set a very weak lamp to *Color only*.
 A very strong lamp matched to a very weak one gets coarse steps when dim, because lights
 only have 255 brightness levels.
-
-After changing these settings or calibrating a lamp, set the other lamps' color or brightness again to update them.
 
 ## If something goes wrong
 

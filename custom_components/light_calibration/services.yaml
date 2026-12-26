@@ -33,6 +33,16 @@ calibrate:
       selector:
         select:
           options: [auto, channels, colors]
+    refine:
+      default: true
+      selector:
+        boolean:
+
+refine:
+  target:
+    entity:
+      integration: light_calibration
+      domain: light
 
 verify:
   target:

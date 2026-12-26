@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import timedelta
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -21,6 +22,7 @@ from .const import DOMAIN
 
 SETTLE_SECONDS = 2.5
 READ_TIMEOUT = 30
+POLL_SECONDS = 0.1
 SATURATED = 60000
 MIN_SIGNAL = 100
 
@@ -37,8 +39,12 @@ class CalibrationData:
         self.sensors: list[str] = []
         self.gains: Vec = []
         self.profiles: dict[str, dict] = {}
+        self.trims: dict[str, dict[str, float]] = {}
+        # Every loaded light, and those last switched on through this integration.
+        self.lights: dict[str, Any] = {}
+        self.driven: set[str] = set()
         # For every light that takes part in brightness matching: its group, and a
-        # function giving its full luminance for a color (None if it can't show colors).
+        # function giving the most luminance it can offer for a color, if known.
         self.members: dict[str, tuple[str, LuminanceFunction]] = {}
         self._store: Store[dict] = Store(hass, 1, DOMAIN)
 
@@ -47,11 +53,23 @@ class CalibrationData:
         self.sensors = stored.get("sensors", [])
         self.gains = stored.get("gains", [])
         self.profiles = stored.get("profiles", {})
+        self.trims = stored.get("trims", {})
 
     async def async_save(self) -> None:
         await self._store.async_save(
-            {"sensors": self.sensors, "gains": self.gains, "profiles": self.profiles}
+            {
+                "sensors": self.sensors,
+                "gains": self.gains,
+                "profiles": self.profiles,
+                "trims": self.trims,
+            }
         )
+
+    async def async_refresh(self, light_id: str) -> None:
+        """Update a light, and the lights whose brightness may depend on it."""
+        for other_id, light in list(self.lights.items()):
+            if other_id == light_id or other_id in self.members:
+                await light.async_refresh()
 
     async def async_read_bands(self, sensors: list[str] | None = None) -> Vec:
         """Wait for the light to settle, then return a fresh reading of every band."""
@@ -63,7 +81,7 @@ class CalibrationData:
                     states = [self.hass.states.get(entity_id) for entity_id in sensors]
                     if all(s is not None and s.last_reported >= fresh_after for s in states):
                         break
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(POLL_SECONDS)
         except TimeoutError as err:
             raise HomeAssistantError(
                 "No fresh reading from the color sensor. Check that the ESP32 is online "
