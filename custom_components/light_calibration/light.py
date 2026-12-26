@@ -85,6 +85,7 @@ MAX_MIX_ERROR = 0.03
 # The second pass corrects what the first one missed, and stops at this error.
 REFINE_PASSES = 3
 REFINE_GOAL = 0.0015
+REFINE_MIN_GAIN = 0.001  # smaller improvements may just be sensor noise
 
 
 async def async_setup_entry(
@@ -611,8 +612,8 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 xyz = await self._measure(self._corrected(aim, white, 0.8), dark)
                 got = xyz_to_xy(xyz)
                 error = color_error(got, target)
-                if error >= best_error:
-                    break  # as close as this lamp gets
+                if error > best_error - REFINE_MIN_GAIN:
+                    break  # no clear gain, so this is as close as the lamp gets
                 best, best_error = shift, error
                 if error < REFINE_GOAL:
                     break

@@ -17,6 +17,8 @@ jobs:
       - uses: hacs/action@main
         with:
           category: integration
+          # No licence has been chosen yet. Remove this once there is one.
+          ignore: license
 
   hassfest:
     runs-on: ubuntu-latest
