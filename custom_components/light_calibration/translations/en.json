@@ -1,0 +1,67 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Calibrate a light",
+        "description": "Choose the original light. A calibrated copy is created; use the copy in your dashboards, scenes and automations.",
+        "data": {
+          "source": "Light",
+          "brightness_group": "Brightness group"
+        },
+        "data_description": {
+          "brightness_group": "Lamps with the same group name are matched in brightness, limited by the dimmest one. Leave empty to use this lamp's full brightness."
+        }
+      }
+    },
+    "error": {
+      "already_calibrated": "That is already a calibrated light. Choose the original.",
+      "no_color": "That light is unavailable, or has no color or color temperature control."
+    },
+    "abort": {
+      "already_configured": "This light already has a calibration."
+    }
+  },
+  "services": {
+    "calibrate_sensor": {
+      "name": "Calibrate sensor",
+      "description": "Teaches the color sensor using a halogen or incandescent bulb. Do this once, before calibrating lights.",
+      "fields": {
+        "sensor": {
+          "name": "415nm sensor",
+          "description": "The sensor's 415nm band. The other seven are found by name."
+        },
+        "kelvin": {
+          "name": "Color temperature",
+          "description": "Color temperature printed on the reference bulb, at full power."
+        }
+      }
+    },
+    "calibrate": {
+      "name": "Calibrate light",
+      "description": "Measures the light and stores its correction. The room must be dark and the sensor aimed at a white card lit by this light.",
+      "fields": {
+        "method": {
+          "name": "Method",
+          "description": "Auto drives each LED if the light allows it, otherwise it measures a grid of colors."
+        }
+      }
+    },
+    "verify": {
+      "name": "Verify light",
+      "description": "Measures several colors with and without the correction and returns the color and brightness errors. A color error of about 0.003 is just visible side by side."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Brightness matching",
+        "data": {
+          "brightness_group": "Brightness group"
+        },
+        "data_description": {
+          "brightness_group": "Lamps with the same group name are matched in brightness, limited by the dimmest one. Leave empty to use this lamp's full brightness."
+        }
+      }
+    }
+  }
+}

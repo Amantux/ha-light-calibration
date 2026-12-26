@@ -1,0 +1,59 @@
+# Light Calibration for Home Assistant
+
+Adds a calibrated copy of each light. You pick any color in Home Assistant as usual,
+and the copy works out what that lamp must be told to really show it.
+
+## You need
+
+- An ESP32 with an **AS7341** sensor (3V3, GND, SDA to GPIO21, SCL to GPIO22 on a classic ESP32)
+- A **halogen or incandescent bulb** with its color temperature printed on it, used once
+- A plain white card, a matte black tube for the sensor, and a dark room
+
+## Install
+
+1. Add `esphome/color-sensor.yaml` to your ESP32's ESPHome config and flash it.
+2. Copy `custom_components/light_calibration` into `custom_components` in your Home
+   Assistant config folder, then restart Home Assistant.
+3. In **Settings > Devices & services > Add integration**, add **Light Calibration** once
+   for each lamp. Give lamps that should match in brightness the same **Brightness group**,
+   for example the room name.
+
+## Calibrate
+
+Aim the sensor at the white card, shielded from the ESP32's own LEDs. Run these in
+**Developer tools > Actions**.
+
+1. **Sensor, once.** Light the card with only the halogen bulb, undimmed. Run
+   `light_calibration.calibrate_sensor` with the 415nm sensor and the bulb's temperature.
+2. **Each lamp.** Let it warm up for 10 minutes or more, then light the card with only that
+   lamp. Run `light_calibration.calibrate` on the *calibrated* light. Allow 2 to 5 minutes.
+3. **Check.** Run `light_calibration.verify` to see the color error before and after.
+   About 0.003 is just visible side by side.
+
+Keep the sensor, card and lamp distance the same for every lamp in a brightness group, and
+don't change the sensor's `gain` between them. Color doesn't depend on this, but brightness does.
+
+Then use the calibrated lights in dashboards, scenes and automations, not the originals.
+If you calibrate the sensor again, calibrate every lamp again too.
+
+## Brightness groups
+
+Lamps in a group give the same amount of light for the same color and brightness setting.
+100% means the most that *every* lamp in the group can reach for that color, so one weak
+lamp holds the others back. Use one group per room, and leave a very weak lamp out.
+
+To change it, open the lamp's entry under **Light Calibration** and choose **Configure**.
+Clear the field to let a lamp use its full brightness. After changing a group or calibrating
+a lamp, set the other lamps' color or brightness again to update them.
+
+## If something goes wrong
+
+| Message | Fix |
+|---|---|
+| Sensor is overloaded | Move it back, or lower `gain` |
+| Sensor cannot see the lamp | Move it closer, or raise `gain` |
+| No fresh reading | Check the ESP32 is online and each band has `force_update: true` |
+
+## Test
+
+`sh tests/run.sh` runs simulated lamps in the official Home Assistant image (needs Docker).

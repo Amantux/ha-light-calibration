@@ -1,0 +1,12 @@
+{
+  "domain": "light_calibration",
+  "name": "Light Calibration",
+  "codeowners": ["@Amantux"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/Amantux/ha-light-calibration",
+  "integration_type": "helper",
+  "iot_class": "calculated",
+  "requirements": [],
+  "version": "0.2.0"
+}

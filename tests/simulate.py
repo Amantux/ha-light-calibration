@@ -1,0 +1,262 @@
+"""End-to-end check in a real Home Assistant core, with simulated lamps and sensor.
+
+Run: docker run --rm -v "<this folder>:/work" --entrypoint python3 \
+       ghcr.io/home-assistant/home-assistant:stable /work/tests/simulate.py
+
+Lamps have different LED wavelengths, strengths and dimming curves. The sensor has
+its own per-band error and noise. Errors are judged on the true light output, not
+on what the sensor thinks.
+"""
+
+import asyncio
+
+import random
+import shutil
+import sys
+import tempfile
+from math import exp
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from custom_components.light_calibration import calibration, color_model as cm  # noqa: E402
+
+from homeassistant import config_entries, loader  # noqa: E402
+from homeassistant.components.light import ColorMode, LightEntity  # noqa: E402
+from homeassistant.core import HomeAssistant  # noqa: E402
+from homeassistant.helpers import (  # noqa: E402
+    area_registry, category_registry, device_registry, entity, entity_registry,
+    floor_registry, frame, issue_registry, label_registry, restore_state, translation,
+)
+from homeassistant.setup import async_setup_component  # noqa: E402
+from homeassistant.util import color as color_util  # noqa: E402
+
+random.seed(4)
+
+calibration.SETTLE_SECONDS = 0.02
+calibration.READ_TIMEOUT = 3
+
+
+def led(nm, power, sigma=9):
+    return lambda w: power * exp(-0.5 * ((w - nm) / sigma) ** 2)
+
+
+def white(blue, phosphor, power):
+    return lambda w: power * (
+        blue * exp(-0.5 * ((w - 451) / 10) ** 2) + exp(-0.5 * ((w - phosphor) / 50) ** 2)
+    )
+
+
+class Lamp(LightEntity):
+    _attr_should_poll = False
+
+    def __init__(self, name, modes, leds, gamma, interlock=False):
+        self._attr_name = self._attr_unique_id = name
+        self._attr_supported_color_modes = modes
+        self._attr_color_mode = next(iter(modes))
+        self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = 2200, 6500
+        self._attr_is_on = False
+        self.leds, self.gamma, self.interlock = leds, gamma, interlock
+        self.levels = [0.0] * len(leds)
+
+    async def async_turn_on(self, **kw):
+        if "brightness" in kw:
+            self._attr_brightness = kw["brightness"]
+        b = (self._attr_brightness or 255) / 255
+        n = len(self.leds)
+        mix = None
+        for key in ("rgb_color", "rgbw_color", "rgbww_color"):
+            if key in kw:
+                mix = [v / 255 for v in kw[key]]
+        if "xy_color" in kw or "hs_color" in kw:
+            rgb = (color_util.color_xy_to_RGB(*kw["xy_color"]) if "xy_color" in kw
+                   else color_util.color_hs_to_RGB(*kw["hs_color"]))
+            mix = [v / 255 for v in rgb]
+        if "color_temp_kelvin" in kw:
+            cool = (kw["color_temp_kelvin"] - 2200) / 4300
+            mix = [0, 0, 0, cool, 1 - cool]
+        if mix:
+            mix = mix + [0] * (n - len(mix))
+            if self.interlock and max(mix[:3]) > 0:
+                mix[3:] = [0] * (n - 3)
+            self.mix = mix
+        self.levels = [(m * b) ** self.gamma for m in self.mix]
+        self._attr_is_on = True
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kw):
+        self.levels = [0.0] * len(self.leds)
+        self._attr_is_on = False
+        self.async_write_ha_state()
+
+    def spectrum(self, w):
+        return sum(lv * f(w) for lv, f in zip(self.levels, self.leds)) if self._attr_is_on else 0
+
+
+HS, XY, CT = ColorMode.HS, ColorMode.XY, ColorMode.COLOR_TEMP
+LAMPS = [
+    Lamp("a_rgbww", {ColorMode.RGBWW}, [led(625, 1), led(522, .8, 14), led(465, 1.1),
+         white(1.1, 560, .9), white(.25, 595, .9)], 1.0),
+    Lamp("b_rgbww", {ColorMode.RGBWW}, [led(632, .7), led(530, .9, 15), led(458, .8),
+         white(.8, 555, .6), white(.18, 602, 1.0)], 2.2),
+    Lamp("c_rgbw", {ColorMode.RGBW}, [led(620, .9), led(518, .6, 14), led(470, .9),
+         white(.5, 575, .8)], 1.6),
+    Lamp("d_bulb", {XY, CT}, [led(628, .6), led(526, .9, 14), led(462, 1.3),
+         white(1.0, 556, .9), white(.22, 598, .9)], 1.8),
+    Lamp("e_interlock", {ColorMode.RGBWW}, [led(628, .6), led(526, .9, 14), led(462, 1.3),
+         white(1.0, 556, .9), white(.22, 598, .9)], 1.5, interlock=True),
+    Lamp("f_whites", {CT}, [led(628, 0), led(526, 0), led(462, 0),
+         white(1.3, 548, .9), white(.3, 590, .9)], 1.0),
+]
+GOALS = [(f"{k}K", {"color_temp_kelvin": k}, cm.kelvin_to_xy(k)) for k in (2700, 4000, 6000)]
+GOALS += [(f"hs{h},{s}", {"hs_color": [h, s]}, color_util.color_hs_to_xy(h, s))
+          for h, s in ((0, 60), (35, 70), (120, 50), (210, 50), (280, 50))]
+
+
+async def compare_brightness(hass, source):
+    """Put lamps in one group and compare their true luminance for the same request."""
+    call, spread = hass.services.async_call, lambda v: max(v) / min(v) - 1
+    lamps, copies = [x for x in LAMPS if x.name in ("a_rgbww", "b_rgbww", "d_bulb", "f_whites")], []
+    # Real lamps differ much more in strength than in color.
+    for lamp, power in zip(lamps, (1.0, 2.2, 0.6, 1.5)):
+        lamp.leds = [lambda w, f=f, p=power: p * f(w) for f in lamp.leds]
+    for lamp in lamps:
+        flow = await hass.config_entries.flow.async_init(
+            "light_calibration", context={"source": "user"},
+            data={"source": lamp.entity_id, "brightness_group": "Home"})
+        await hass.async_block_till_done()
+        copies.append((flow["result"], next(
+            s.entity_id for s in hass.states.async_all("light")
+            if s.attributes.get("source") == lamp.entity_id)))
+
+    async def luminance(index, data):
+        await call("light", "turn_on", {"entity_id": copies[index][1], **data}, blocking=True)
+        return cm.spectrum_to_xyz(lamps[index].spectrum)[1]
+
+    async def compare():
+        rows = {}
+        for name, data, _ in GOALS:
+            members = range(4) if "color_temp_kelvin" in data else range(3)
+            for b in (255, 128, 40):
+                rows[name, b] = [await luminance(i, {**data, "brightness": b}) for i in members]
+        return rows
+
+    before = await compare()
+    for (_, entity_id), lamp in zip(copies, lamps):
+        source["light"] = lamp.spectrum
+        await call("light_calibration", "calibrate", {"entity_id": entity_id}, blocking=True)
+    after = await compare()
+    print("\nbrightness: brightest lamp compared with dimmest, before -> after")
+    for key, values in after.items():
+        print(f"   {key[0]:>9} @{key[1]:<3} +{spread(before[key]):.0%} -> +{spread(values):.0%}")
+    average = [sum(map(spread, x.values())) / len(x) for x in (before, after)]
+    print(f"brightness: average difference {average[0]:.0%} -> {average[1]:.0%}")
+
+    # Leaving the group must give a strong lamp its full output back.
+    entry = copies[1][0]
+    matched = await luminance(1, {"color_temp_kelvin": 4000, "brightness": 255})
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(form["flow_id"], {})
+    await hass.async_block_till_done()
+    alone = await luminance(1, {"color_temp_kelvin": 4000, "brightness": 255})
+    print(f"brightness: lamp b at full, in the group {matched:.1f}, on its own {alone:.1f}")
+    return average[1] > 0.15 or alone < matched * 1.2
+
+
+async def main():
+    config = Path(tempfile.mkdtemp())
+    shutil.copytree(ROOT / "custom_components", config / "custom_components")
+    hass = HomeAssistant(str(config))
+    loader.async_setup(hass)
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    entity.async_setup(hass)
+    frame.async_setup(hass)
+    translation.async_setup(hass)
+    await hass.config_entries.async_initialize()
+    for registry in (area_registry, category_registry, device_registry, entity_registry,
+                     floor_registry, issue_registry, label_registry):
+        if hasattr(registry, "async_setup"):
+            registry.async_setup(hass)
+        result = registry.async_load(hass)
+        if asyncio.iscoroutine(result):
+            await result
+    await restore_state.async_load(hass)
+    assert await async_setup_component(hass, "homeassistant", {})
+    assert await async_setup_component(hass, "light", {})
+    await hass.data["light"].async_add_entities(LAMPS)
+
+    source = {"light": lambda w: cm.planck(w, 2800) * .6}
+    band_error = [random.uniform(.4, 2.2) for _ in cm.BANDS]
+
+    async def sensor():
+        while True:
+            for band, error, value in zip(cm.BANDS, band_error, cm.spectrum_to_bands(source["light"])):
+                reading = (value * error * 300 + 15) * random.gauss(1, .003)
+                hass.states.async_set(f"sensor.cal_{band}", str(round(reading)), force_update=True)
+            await asyncio.sleep(.03)
+
+    task = asyncio.create_task(sensor())
+    call = hass.services.async_call
+    assert await async_setup_component(hass, "light_calibration", {})
+    await call("light_calibration", "calibrate_sensor",
+               {"sensor": "sensor.cal_415nm", "kelvin": 2800}, blocking=True)
+
+    async def true_error(lamp, entity_id, data, goal):
+        await call("light", "turn_on", {"entity_id": entity_id, **data}, blocking=True)
+        return cm.color_error(cm.xyz_to_xy(cm.spectrum_to_xyz(lamp.spectrum)), goal)
+
+    if sys.argv[1:] == ["brightness"]:
+        try:
+            return await compare_brightness(hass, source)
+        finally:
+            task.cancel()
+            await hass.async_stop(force=True)
+
+    failed = False
+    wanted = sys.argv[1:]
+    for lamp in [x for x in LAMPS if not wanted or x.name in wanted]:
+        flow = await hass.config_entries.flow.async_init(
+            "light_calibration", context={"source": "user"}, data={"source": lamp.entity_id, "brightness_group": "Home"})
+        assert flow["type"] == "create_entry", flow
+        await hass.async_block_till_done()
+        fixed = next(s.entity_id for s in hass.states.async_all("light")
+                     if s.attributes.get("source") == lamp.entity_id)
+        goals = GOALS if lamp.name != "f_whites" else GOALS[:3]
+        source["light"] = lamp.spectrum
+        before = {(n, b): await true_error(lamp, fixed, {**d, "brightness": b}, g)
+                  for n, d, g in goals for b in (200, 60)}
+        await call("light_calibration", "calibrate", {"entity_id": fixed}, blocking=True)
+        after = {(n, b): await true_error(lamp, fixed, {**d, "brightness": b}, g)
+                 for n, d, g in goals for b in (200, 60)}
+        report = await call("light_calibration", "verify", {"entity_id": fixed},
+                            blocking=True, return_response=True)
+        avg = [sum(x.values()) / len(x) for x in (before, after)]
+        print(f"\n{lamp.name}: {hass.states.get(fixed).attributes['calibration']}"
+              f"  true error {avg[0]:.4f} -> {avg[1]:.4f}"
+              f"  (verify says {report[fixed]['average_before']} -> {report[fixed]['average_after']})")
+        for key in before:
+            print(f"   {key[0]:>9} @{key[1]:<3} {before[key]:.4f} -> {after[key]:.4f}")
+        failed |= avg[1] >= avg[0]
+        await call("light", "turn_off", {"entity_id": fixed}, blocking=True)
+        assert hass.states.get(lamp.entity_id).state == "off"
+        assert hass.states.get(fixed).state == "off"
+    task.cancel()
+    await hass.async_stop(force=True)
+    return failed
+
+
+async def guarded():
+    """Run main, and say where it was if it gets stuck."""
+    task = asyncio.create_task(main())
+    done, _ = await asyncio.wait({task}, timeout=70)
+    if not done:
+        task.print_stack()
+        sys.exit("Timed out")
+    return task.result()
+
+
+if __name__ == "__main__":
+    xy = cm.kelvin_to_xy(2856)
+    assert cm.color_error(xy, (0.4476, 0.4074)) < 0.003, xy  # CIE illuminant A
+    sys.exit(asyncio.run(guarded()))

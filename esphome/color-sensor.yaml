@@ -1,0 +1,22 @@
+# Add this to your ESP32's existing ESPHome config.
+# GPIO21/22 suit a classic ESP32 board; C3 and S3 boards use other pins.
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+
+# force_update makes every reading reach Home Assistant, even an unchanged one.
+# The integration needs that to know a reading is fresh.
+sensor:
+  - platform: as7341
+    update_interval: 2s
+    gain: X8
+    atime: 99
+    astep: 999
+    f1: { name: "Cal 415nm", force_update: true }
+    f2: { name: "Cal 445nm", force_update: true }
+    f3: { name: "Cal 480nm", force_update: true }
+    f4: { name: "Cal 515nm", force_update: true }
+    f5: { name: "Cal 555nm", force_update: true }
+    f6: { name: "Cal 590nm", force_update: true }
+    f7: { name: "Cal 630nm", force_update: true }
+    f8: { name: "Cal 680nm", force_update: true }

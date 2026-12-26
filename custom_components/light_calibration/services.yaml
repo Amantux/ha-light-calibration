@@ -1,0 +1,35 @@
+calibrate_sensor:
+  fields:
+    sensor:
+      required: true
+      selector:
+        entity:
+          domain: sensor
+    kelvin:
+      required: true
+      default: 2800
+      selector:
+        number:
+          min: 2000
+          max: 7000
+          step: 50
+          unit_of_measurement: K
+          mode: box
+
+calibrate:
+  target:
+    entity:
+      integration: light_calibration
+      domain: light
+  fields:
+    method:
+      default: auto
+      selector:
+        select:
+          options: [auto, channels, colors]
+
+verify:
+  target:
+    entity:
+      integration: light_calibration
+      domain: light
