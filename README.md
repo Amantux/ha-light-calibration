@@ -48,7 +48,7 @@ To change it, open the lamp's entry under **Light Calibration** and choose **Con
 don't need to calibrate again. Lamps set to *Color only* don't hold back their group.
 
 *Brightness only* is a poor fit for lamps that switch their white LEDs off while showing a
-color: Home Assistant leaves those nearly dark for some colors, and the match can be 50% off.
+color: Home Assistant leaves those nearly dark for some colors, and the brightness match can be far off (76% in one test).
 
 ## Brightness groups
 
