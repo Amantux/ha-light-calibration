@@ -3,10 +3,10 @@
   "name": "Light Calibration",
   "codeowners": ["@Amantux"],
   "config_flow": true,
-  "dependencies": [],
   "documentation": "https://github.com/Amantux/ha-light-calibration",
   "integration_type": "helper",
   "iot_class": "calculated",
+  "issue_tracker": "https://github.com/Amantux/ha-light-calibration/issues",
   "requirements": [],
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

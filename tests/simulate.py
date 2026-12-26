@@ -364,6 +364,14 @@ async def tuning(hass, source, name):
               f"ratio {now:.2f}, wanted {want}")
         await trim(i, "brightness", 0)
 
+    # Quick switching through the copy must not stop it following the sliders.
+    await call("light", "turn_off", {"entity_id": copies[0]}, blocking=True)
+    start = await show(0, neutral)
+    await asyncio.sleep(.1)
+    mine, _ = await trim(0, "brightness", -20)
+    check("still adjusts after quick off and on", abs(mine[1] / start[1] - .8) < .05)
+    await trim(0, "brightness", 0)
+
     # A lamp switched on without its calibrated copy must be left alone.
     await call("light", "turn_off", {"entity_id": copies[0]}, blocking=True)
     await call("light", "turn_on", {"entity_id": lamps[0].entity_id, "brightness": 77,
@@ -473,7 +481,7 @@ async def main():
 async def guarded():
     """Run main, and say where it was if it gets stuck."""
     task = asyncio.create_task(main())
-    done, _ = await asyncio.wait({task}, timeout=70)
+    done, _ = await asyncio.wait({task}, timeout=180)
     if not done:
         task.print_stack()
         sys.exit("Timed out")

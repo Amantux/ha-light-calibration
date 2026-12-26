@@ -39,7 +39,7 @@ from homeassistant.helpers import (
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.util import color as color_util
+from homeassistant.util import color as color_util, dt as dt_util
 
 from .calibration import CalibrationData
 from .color_model import (
@@ -141,6 +141,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
         self._label = entry.title
         self._whites: str = entry.options.get(CONF_WHITES, WHITES_BALANCED)
         self._last_command: dict[str, Any] | None = None
+        self._sent_at = dt_util.utcnow()
         self._attr_brightness = 255
 
         has_color = color_supported(self._source_modes)
@@ -176,7 +177,13 @@ class CalibratedLight(LightEntity, RestoreEntity):
                 self._set_target(kelvin=attributes[ATTR_COLOR_TEMP_KELVIN])
 
         @callback
-        def source_changed(_event) -> None:
+        def source_changed(event) -> None:
+            # Events can arrive late, so judge by the states they carry, and ignore a
+            # switch-off from before the last command.
+            old, new = event.data["old_state"], event.data["new_state"]
+            went_off = old and old.state == STATE_ON and not (new and new.state == STATE_ON)
+            if went_off and (new is None or new.last_updated >= self._sent_at):
+                self._data.driven.discard(self._profile_id)
             if not self._busy:
                 self._sync_source()
                 self.async_write_ha_state()
@@ -185,6 +192,8 @@ class CalibratedLight(LightEntity, RestoreEntity):
             async_track_state_change_event(self.hass, self._source, source_changed)
         )
         self._sync_source()
+        if not self._attr_is_on:
+            self._data.driven.discard(self._profile_id)
         # Settings may just have changed, so bring lights that are on up to date.
         self.hass.async_create_task(self._data.async_refresh(self._profile_id))
 
@@ -193,8 +202,6 @@ class CalibratedLight(LightEntity, RestoreEntity):
         state = self.hass.states.get(self._source)
         self._attr_available = state is not None and state.state != STATE_UNAVAILABLE
         self._attr_is_on = state is not None and state.state == STATE_ON
-        if not self._attr_is_on:
-            self._data.driven.discard(self._profile_id)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -231,6 +238,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
         self._set_target(kwargs.get(ATTR_XY_COLOR), kwargs.get(ATTR_COLOR_TEMP_KELVIN))
         extra = {k: kwargs[k] for k in (ATTR_TRANSITION,) if k in kwargs}
         command = await self._current_command()
+        self._sent_at = dt_util.utcnow()
         await self._send(command | extra)
         self._last_command = command
         self._data.driven.add(self._profile_id)
@@ -263,6 +271,7 @@ class CalibratedLight(LightEntity, RestoreEntity):
         if self._busy:
             raise HomeAssistantError(f"{self._label} is being measured")
         extra = {k: kwargs[k] for k in (ATTR_TRANSITION,) if k in kwargs}
+        self._data.driven.discard(self._profile_id)
         await self._call(SERVICE_TURN_OFF, extra)
         self._attr_is_on = False
         self.async_write_ha_state()

@@ -11,9 +11,16 @@ and the copy works out what that lamp must be told to really show it.
 
 ## Install
 
-1. Add `esphome/color-sensor.yaml` to your ESP32's ESPHome config and flash it.
-2. Copy `custom_components/light_calibration` into `custom_components` in your Home
-   Assistant config folder, then restart Home Assistant.
+Needs Home Assistant 2025.8 or newer.
+
+1. Add [`esphome/color-sensor.yaml`](esphome/color-sensor.yaml) to your ESP32's ESPHome
+   config and flash it.
+2. In HACS, open the menu and choose **Custom repositories**. Add
+   `https://github.com/Amantux/ha-light-calibration` with the type **Integration**, then
+   download **Light Calibration** and restart Home Assistant.
+
+   Without HACS, copy `custom_components/light_calibration` into the `custom_components`
+   folder of your Home Assistant config instead, then restart.
 3. In **Settings > Devices & services > Add integration**, add **Light Calibration** once
    for each lamp. Choose what to **Align**, and give lamps that should match in brightness
    the same **Brightness group**, for example the room name.
